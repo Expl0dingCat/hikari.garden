@@ -22,6 +22,8 @@ click a flower to remember the day it was planted.
 
 ## growing your own
 
+needs Node 22.12+ (see `.nvmrc`).
+
 ```bash
 git clone https://github.com/Expl0dingCat/hikari.garden.git
 cd hikari.garden
@@ -51,10 +53,14 @@ make docker    # builds and starts on port 3000
 
 ```bash
 npm run build
-node build
+BODY_SIZE_LIMIT=256M node build
 ```
 
-listens on port 3000. the `data/` directory holds the database and uploaded images — back it up, that's where the flowers live.
+listens on port 3000. `BODY_SIZE_LIMIT` matters: without it adapter-node caps request bodies at 512KB and photo uploads fail with a 413 (the Docker image sets it for you).
+
+behind a reverse proxy (the usual setup — the login cookie requires HTTPS), also set `ADDRESS_HEADER=x-forwarded-for` and `XFF_DEPTH=1` so rate limiting and dew gifts see each visitor's real IP instead of the proxy's.
+
+the `data/` directory holds the database and uploaded images — back it up, that's where the flowers live.
 
 ## structure
 

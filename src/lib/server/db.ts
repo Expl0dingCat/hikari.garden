@@ -1,62 +1,48 @@
 import Database from 'better-sqlite3';
-import { resolve } from 'path';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'fs';
+import { basename, resolve } from 'path';
+import { runMigrations } from './migrations.js';
 
-const DB_PATH = resolve('data/entries.db');
+const KEEP_BACKUPS = 10;
 
-const db = new Database(DB_PATH);
+/**
+ * Open (or create) a hikari database and bring it to the latest schema
+ * version. If migrations are pending on an existing database, a timestamped
+ * backup copy is written to <dir>/backups/ first.
+ */
+export function openDatabase(dbPath: string): Database.Database {
+	const isFile = dbPath !== ':memory:';
+	const existedBefore = isFile && existsSync(dbPath);
+	if (isFile) mkdirSync(resolve(dbPath, '..'), { recursive: true });
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+	const db = new Database(dbPath);
+	db.pragma('journal_mode = WAL');
+	db.pragma('foreign_keys = ON');
 
-db.exec(`
-	CREATE TABLE IF NOT EXISTS entries (
-		id TEXT PRIMARY KEY,
-		date TEXT NOT NULL,
-		created_at INTEGER NOT NULL,
-		updated_at INTEGER NOT NULL,
-		text TEXT NOT NULL,
-		mood_joy REAL NOT NULL,
-		mood_energy REAL NOT NULL,
-		mood_tenderness REAL NOT NULL,
-		mood_clarity REAL NOT NULL,
-		mood_hope REAL NOT NULL,
-		flower_seed INTEGER NOT NULL,
-		flower_name TEXT NOT NULL,
-		tags TEXT,
-		title TEXT,
-		weather TEXT,
-		images TEXT,
-		song TEXT,
-		smells INTEGER NOT NULL DEFAULT 0
-	);
+	runMigrations(db, () => {
+		if (!existedBefore) return;
+		const backupDir = resolve(dbPath, '..', 'backups');
+		mkdirSync(backupDir, { recursive: true });
+		// Flush the WAL so the bare file copy is complete and consistent
+		db.pragma('wal_checkpoint(TRUNCATE)');
+		const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+		copyFileSync(dbPath, resolve(backupDir, `${basename(dbPath)}.${stamp}.bak`));
+		pruneBackups(backupDir);
+	});
 
-	CREATE TABLE IF NOT EXISTS sessions (
-		token TEXT PRIMARY KEY,
-		created_at INTEGER NOT NULL,
-		expires_at INTEGER NOT NULL
-	);
-`);
+	return db;
+}
 
-// Migrations
-const cols = db.prepare("PRAGMA table_info(entries)").all() as { name: string }[];
-const colNames = cols.map((c) => c.name);
-if (!colNames.includes('title')) {
-	db.exec("ALTER TABLE entries ADD COLUMN title TEXT");
+function pruneBackups(backupDir: string) {
+	const backups = readdirSync(backupDir)
+		.filter((f) => f.endsWith('.bak'))
+		.map((f) => resolve(backupDir, f))
+		.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+	for (const old of backups.slice(KEEP_BACKUPS)) unlinkSync(old);
 }
-if (!colNames.includes('weather')) {
-	db.exec("ALTER TABLE entries ADD COLUMN weather TEXT");
-}
-if (!colNames.includes('images')) {
-	db.exec("ALTER TABLE entries ADD COLUMN images TEXT");
-}
-if (!colNames.includes('song')) {
-	db.exec("ALTER TABLE entries ADD COLUMN song TEXT");
-}
-if (!colNames.includes('smells')) {
-	db.exec("ALTER TABLE entries ADD COLUMN smells INTEGER NOT NULL DEFAULT 0");
-}
-if (!colNames.includes('is_starred')) {
-	db.exec("ALTER TABLE entries ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0");
-}
+
+const DB_PATH = process.env.HIKARI_DB_PATH ?? resolve('data/entries.db');
+
+const db = openDatabase(DB_PATH);
 
 export default db;

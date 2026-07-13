@@ -1,15 +1,23 @@
 <script lang="ts">
 	import { selectedFlower, entries, cursorDefault, cursorPointer, isAdmin } from '$lib/stores/garden.js';
 	import { fade, fly } from 'svelte/transition';
-	import { generateFlowerDNA } from '$lib/generation/FlowerDNA.js';
+	import { generateFlowerDNA, getMutation } from '$lib/generation/FlowerDNA.js';
 	import { renderFlower } from '$lib/generation/PixelArtRenderer.js';
+	import { createPostcard } from '$lib/postcard.js';
+	import { findMoodWord } from '$lib/generation/MoodWords.js';
 	import { marked } from 'marked';
 	import { mulberry32 } from '$lib/generation/SeededRandom.js';
 	import { env } from '$env/dynamic/public';
+	import Dialog from '$lib/components/ui/Dialog.svelte';
+	import Button from '$lib/components/ui/Button.svelte';
+	import { toast } from '$lib/stores/toast.js';
+	import type { Attachment } from '$lib/types.js';
 
 	const OWNER_TZ = env.PUBLIC_OWNER_TIMEZONE || 'America/Toronto';
 
 	const OWNER_TZ_LABEL = env.PUBLIC_OWNER_TIMEZONE_LABEL || 'Toronto';
+
+	const COMPANION_NAME = env.PUBLIC_COMPANION_NAME || 'someone dear';
 
 	let visible = $derived($selectedFlower !== null);
 	let entry = $derived($selectedFlower);
@@ -31,6 +39,160 @@
 	let linkCopiedTimer: ReturnType<typeof setTimeout> | null = null;
 	let lightboxOpen = $state(false);
 	let lightboxIndex = $state(0);
+
+	// ─── rarity: seed-rolled mutation (v2 flowers only) ───
+	let mutation = $derived(
+		entry ? getMutation({ flowerSeed: entry.flowerSeed, dnaVersion: entry.dnaVersion ?? 1 }) : null
+	);
+
+	// ─── dew gifts: anonymous visitor dewdrops ───
+	let dewCount = $state(0);
+	let dewGifted = $state(false);
+	let dewGifting = $state(false);
+	let dewSettling = $state(false);
+	let dewSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+	$effect(() => {
+		const id = entry?.id;
+		dewCount = 0;
+		dewGifted = false;
+		dewSettling = false;
+		if (!id) return;
+		try {
+			dewGifted = localStorage.getItem('hikari-dew-' + id) === '1';
+		} catch {
+			// localStorage unavailable — button state just won't persist
+		}
+		let cancelled = false;
+		fetch(`/api/dew?entryId=${encodeURIComponent(id)}`)
+			.then((res) => (res.ok ? res.json() : null))
+			.then((data) => {
+				if (!cancelled && data && typeof data.count === 'number') dewCount = data.count;
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+			if (dewSettleTimer) clearTimeout(dewSettleTimer);
+		};
+	});
+
+	async function handleDewGift() {
+		if (!entry || dewGifted || dewGifting) return;
+		// Snapshot the target — `entry` is $derived($selectedFlower) and the
+		// user can open a DIFFERENT flower while the POST is in flight
+		const target = entry;
+		dewGifting = true;
+		try {
+			const res = await fetch('/api/dew', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ entryId: target.id })
+			});
+			if (res.ok) {
+				const data = await res.json();
+				try {
+					localStorage.setItem('hikari-dew-' + target.id, '1');
+				} catch {
+					// localStorage unavailable — server still remembers
+				}
+				// Only touch card state if this flower is still the one on screen
+				if (entry?.id === target.id) {
+					dewGifted = true;
+					if (typeof data.count === 'number') dewCount = data.count;
+					if (data.gifted) {
+						// A droplet settles onto the flower
+						dewSettling = true;
+						if (dewSettleTimer) clearTimeout(dewSettleTimer);
+						dewSettleTimer = setTimeout(() => {
+							dewSettling = false;
+						}, 1400);
+					}
+				}
+			}
+		} catch {}
+		dewGifting = false;
+	}
+
+	// ─── postcard: share or download a composed card ───
+	let sendingPostcard = $state(false);
+	async function handlePostcard() {
+		if (!entry || sendingPostcard) return;
+		sendingPostcard = true;
+		try {
+			const blob = await createPostcard(entry);
+			const filename = `${entry.flowerName.replace(/[^a-zA-Z0-9]/g, '-')}.png`;
+			const file = new File([blob], filename, { type: 'image/png' });
+			if (typeof navigator.share === 'function' && navigator.canShare?.({ files: [file] })) {
+				try {
+					await navigator.share({ files: [file], title: entry.flowerName });
+				} catch {
+					// share sheet dismissed — that's fine
+				}
+			} else {
+				const url = URL.createObjectURL(blob);
+				const a = document.createElement('a');
+				a.href = url;
+				a.download = filename;
+				a.click();
+				URL.revokeObjectURL(url);
+			}
+		} catch {
+			toast('the postcard would not compose — try again', 'warn');
+		}
+		sendingPostcard = false;
+	}
+
+	// ─── Quiet traces: attachments (voice / doodle / gratitude) ───
+	let attachments = $state<Attachment[]>([]);
+	let gratitudeOpen = $state(false);
+	let doodleView = $state<string | null>(null);
+
+	let voiceTrace = $derived(attachments.find((a) => a.kind === 'voice' && a.filename));
+	let doodleTraces = $derived(attachments.filter((a) => a.kind === 'doodle' && a.filename));
+	let gratitudeTrace = $derived(attachments.find((a) => a.kind === 'gratitude'));
+	let gratitudeTraceLines = $derived.by(() => {
+		const lines = gratitudeTrace?.meta?.lines;
+		return Array.isArray(lines) ? lines.filter((l): l is string => typeof l === 'string') : [];
+	});
+	let hasTraces = $derived(!!voiceTrace || doodleTraces.length > 0 || gratitudeTraceLines.length > 0);
+
+	// Lazy-fetch when the card opens (or the entry changes)
+	$effect(() => {
+		const id = entry?.id;
+		attachments = [];
+		gratitudeOpen = false;
+		doodleView = null;
+		if (!id) return;
+		let cancelled = false;
+		fetch(`/api/attachments?entryId=${encodeURIComponent(id)}`)
+			.then((res) => (res.ok ? res.json() : null))
+			.then((data) => {
+				if (!cancelled && data && Array.isArray(data.attachments)) {
+					attachments = data.attachments;
+				}
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	let deletingAttachmentId = $state<string | null>(null);
+	async function handleDeleteAttachment(a: Attachment) {
+		if (deletingAttachmentId) return;
+		deletingAttachmentId = a.id;
+		try {
+			const res = await fetch(`/api/attachments/${a.id}`, { method: 'DELETE' });
+			if (res.ok) {
+				attachments = attachments.filter((x) => x.id !== a.id);
+			}
+		} catch {}
+		deletingAttachmentId = null;
+	}
+
+	function moodWordHue(word: string): number {
+		return findMoodWord(word)?.hue ?? 200;
+	}
 	let flowerCanvas: HTMLCanvasElement;
 	let flowerSideEl: HTMLDivElement;
 	let textSideHeight = $state('auto');
@@ -53,7 +215,6 @@
 
 	// ─── Song playback via Spotify embed ───
 	let songPlaying = $state(false);
-	let embedReady = $state(false);
 	let embedController: any = null;
 	let embedContainer: HTMLDivElement | null = null;
 
@@ -104,7 +265,6 @@
 			}, (controller: any) => {
 				if (embedContainer !== container) { try { controller.destroy(); } catch {} return; }
 				embedController = controller;
-				embedReady = true;
 				controller.addListener('playback_update', (e: any) => {
 					songPlaying = !e.data.isPaused;
 				});
@@ -136,7 +296,6 @@
 			embedContainer = null;
 		}
 		songPlaying = false;
-		embedReady = false;
 	}
 
 	const FLOWER_SCALE = 5;
@@ -156,7 +315,71 @@
 
 	marked.setOptions({ breaks: true, gfm: true });
 
-	let renderedHtml = $derived(displayedText ? marked.parse(displayedText) as string : '');
+	// ─── sanitizer: marked passes raw HTML through untouched, and entry text
+	// is authored by both owner and companion but rendered to EVERYONE — an
+	// allowlist walk over the parsed DOM keeps markdown formatting while
+	// stripping script vectors (tags, event handlers, javascript: urls). ───
+	const SAFE_TAGS = new Set([
+		'P', 'BR', 'HR', 'STRONG', 'EM', 'B', 'I', 'U', 'S', 'DEL', 'CODE', 'PRE',
+		'BLOCKQUOTE', 'UL', 'OL', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+		'A', 'IMG', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'SPAN'
+	]);
+	// Anything scriptable or embedding is removed wholesale, content included
+	const DROP_TAGS = new Set([
+		'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'FORM', 'INPUT', 'BUTTON',
+		'TEXTAREA', 'SELECT', 'LINK', 'META', 'BASE', 'TITLE', 'NOSCRIPT'
+	]);
+	const SAFE_ATTRS: Record<string, string[]> = {
+		A: ['href', 'title'],
+		IMG: ['src', 'alt', 'title'],
+		TH: ['align'],
+		TD: ['align']
+	};
+
+	function safeUrl(value: string, allowData: boolean): boolean {
+		const v = value.trim();
+		return /^(https?:|mailto:|#|\/(?!\/))/i.test(v) || (allowData && /^data:image\//i.test(v));
+	}
+
+	function sanitizeNode(node: Element) {
+		for (const child of Array.from(node.children)) {
+			sanitizeNode(child);
+			const tag = child.tagName;
+			if (DROP_TAGS.has(tag)) {
+				child.remove();
+				continue;
+			}
+			if (!SAFE_TAGS.has(tag)) {
+				// Unknown tag — keep its (already sanitized) children, drop the shell
+				child.replaceWith(...Array.from(child.childNodes));
+				continue;
+			}
+			const allowed = SAFE_ATTRS[tag] ?? [];
+			for (const attr of Array.from(child.attributes)) {
+				const name = attr.name.toLowerCase();
+				if (!allowed.includes(name)) {
+					child.removeAttribute(attr.name);
+					continue;
+				}
+				if ((name === 'href' || name === 'src') && !safeUrl(attr.value, name === 'src')) {
+					child.removeAttribute(attr.name);
+				}
+			}
+			if (tag === 'A') {
+				child.setAttribute('rel', 'noopener noreferrer');
+				child.setAttribute('target', '_blank');
+			}
+		}
+	}
+
+	function sanitizeHtml(html: string): string {
+		if (typeof DOMParser === 'undefined') return '';
+		const doc = new DOMParser().parseFromString(html, 'text/html');
+		sanitizeNode(doc.body);
+		return doc.body.innerHTML;
+	}
+
+	let renderedHtml = $derived(displayedText ? sanitizeHtml(marked.parse(displayedText) as string) : '');
 
 	const moodAxes = [
 		{ key: 'joy' as const, label: 'Joy', left: '#78909c', right: '#ffd54f' },
@@ -170,7 +393,7 @@
 		const currentEntry = entry;
 		if (currentEntry) {
 			if (flowerCanvas) {
-				const dna = generateFlowerDNA(currentEntry.mood, currentEntry.flowerSeed);
+				const dna = generateFlowerDNA(currentEntry.mood, currentEntry.flowerSeed, currentEntry.color ?? undefined);
 				const rendered = renderFlower(dna);
 				const w = rendered.width;
 				const h = rendered.height;
@@ -352,25 +575,30 @@
 			return;
 		}
 		if (smelling) return;
+		// Snapshot — the user can switch flowers while the POST is in flight
+		const target = entry;
 		smelling = true;
 		try {
-			const res = await fetch(`/api/entries/${entry.id}`, {
+			const res = await fetch(`/api/entries/${target.id}`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ action: 'smell' })
 			});
 			if (res.ok) {
 				const data = await res.json();
-				smellCount = data.smells;
-				smelled = true;
 				entries.update((all) =>
-					all.map((e) => (e.id === entry!.id ? { ...e, smells: data.smells } : e))
+					all.map((e) => (e.id === target.id ? { ...e, smells: data.smells } : e))
 				);
-				// Show toast
-				const scent = generateScent(entry!.mood, entry!.flowerSeed);
-				smellToast = `you smelled ${entry!.flowerName} — it smells like ${scent}`;
-				if (smellToastTimer) clearTimeout(smellToastTimer);
-				smellToastTimer = setTimeout(() => { smellToast = null; }, 4000);
+				// Only touch card state if this flower is still the one on screen
+				if (entry?.id === target.id) {
+					smellCount = data.smells;
+					smelled = true;
+					// Show toast
+					const scent = generateScent(target.mood, target.flowerSeed);
+					smellToast = `you smelled ${target.flowerName} — it smells like ${scent}`;
+					if (smellToastTimer) clearTimeout(smellToastTimer);
+					smellToastTimer = setTimeout(() => { smellToast = null; }, 4000);
+				}
 			}
 		} catch {}
 		smelling = false;
@@ -378,37 +606,58 @@
 
 	async function handleStar() {
 		if (!entry || starring) return;
+		// Snapshot — the user can switch flowers while the POST is in flight
+		const target = entry;
 		starring = true;
 		try {
-			const res = await fetch(`/api/entries/${entry.id}`, {
+			const res = await fetch(`/api/entries/${target.id}`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ action: 'star' })
 			});
 			if (res.ok) {
 				const data = await res.json();
-				starred = data.isStarred;
 				entries.update((all) =>
-					all.map((e) => (e.id === entry!.id ? { ...e, isStarred: data.isStarred } : e))
+					all.map((e) => (e.id === target.id ? { ...e, isStarred: data.isStarred } : e))
 				);
+				// Only touch card state if this flower is still the one on screen
+				if (entry?.id === target.id) {
+					starred = data.isStarred;
+				}
+			} else {
+				toast('the star slipped away — try again', 'warn');
 			}
-		} catch {}
+		} catch {
+			toast('the star slipped away — try again', 'warn');
+		}
 		starring = false;
 	}
 
 	let deleting = $state(false);
-	async function handleDelete() {
+	let confirmDeleteOpen = $state(false);
+
+	function handleDelete() {
 		if (!entry || deleting) return;
-		if (!confirm('Delete this flower permanently?')) return;
+		confirmDeleteOpen = true;
+	}
+
+	async function confirmDelete() {
+		if (!entry || deleting) return;
+		const target = entry;
+		confirmDeleteOpen = false;
 		deleting = true;
 		try {
-			const res = await fetch(`/api/entries/${entry.id}`, { method: 'DELETE' });
+			const res = await fetch(`/api/entries/${target.id}`, { method: 'DELETE' });
 			if (res.ok) {
-				const id = entry.id;
-				entries.update((all) => all.filter((e) => e.id !== id));
-				close();
+				entries.update((all) => all.filter((e) => e.id !== target.id));
+				toast('the flower was let go');
+				if (entry?.id === target.id) close();
+			} else {
+				toast('it would not let go — try again', 'warn');
 			}
-		} catch {}
+		} catch {
+			toast('it would not let go — try again', 'warn');
+		}
 		deleting = false;
 	}
 
@@ -425,7 +674,7 @@
 
 	function exportFlowerCard() {
 		if (!entry) return;
-		const dna = generateFlowerDNA(entry.mood, entry.flowerSeed);
+		const dna = generateFlowerDNA(entry.mood, entry.flowerSeed, entry.color ?? undefined);
 		const rendered = renderFlower(dna);
 		const scale = 8;
 		const cardW = 400;
@@ -482,6 +731,7 @@
 
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
+			if (doodleView) { doodleView = null; return; }
 			if (lightboxOpen) { lightboxOpen = false; return; }
 			close();
 		}
@@ -578,7 +828,12 @@
 	<div class="overlay" style="cursor:{$cursorDefault};--link-color:{petalColor};--cursor-pointer:{$cursorPointer}" transition:fade={{ duration: 300 }} onclick={close}>
 		<div class="reveal-card" transition:fly={{ y: 30, duration: 400 }} onclick={(e) => e.stopPropagation()}>
 			<div class="top-bar">
-				<span class="top-date">{formatDateLine(entry.date)}</span>
+				<span class="top-date">
+					{formatDateLine(entry.date)}
+					{#if entry.color}
+						<span class="day-color-swatch" style="background: {entry.color}" title="the color of that day"></span>
+					{/if}
+				</span>
 				<button class="smell-btn" class:smelled onclick={handleSmell} disabled={smelling}>
 					<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
 						<path d="M12 20c-4 0-7-2.5-7-6 0-4 3-6 5-9 .4-.6 1.2-.6 1.6-.1l.4.5c2 3 5 5 5 8.6 0 3.5-3 6-5 6z"/>
@@ -614,9 +869,41 @@
 							bind:this={flowerCanvas}
 							class="flower-canvas"
 						></canvas>
+						{#if dewSettling}
+							<div class="dew-settle" aria-hidden="true"></div>
+						{/if}
 					</div>
 					<div class="flower-name">{entry.flowerName}</div>
+					{#if mutation}
+						<div class="mutation-line" transition:fade={{ duration: 400 }}>this one grew {mutation.name}</div>
+					{/if}
+					{#if entry.author === 'companion'}
+						<div class="companion-line">planted by {COMPANION_NAME}</div>
+					{/if}
+					{#if entry.moodWords && entry.moodWords.length > 0}
+						<div class="mood-word-chips">
+							{#each entry.moodWords as word (word)}
+								<span class="mood-word-chip" style="--hue: {moodWordHue(word)}">{word}</span>
+							{/each}
+						</div>
+					{/if}
 					<div class="flower-age">{flowerAge(entry.date)}</div>
+
+					{#if dewCount > 0 || !$isAdmin}
+						<div class="dew-section">
+							{#if dewCount > 0}
+								<span class="dew-line" transition:fade={{ duration: 300 }}>
+									<svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M12 21c-3.6 0-6.5-2.7-6.5-6.2 0-3.8 3.6-6.7 5.7-10.4.3-.6 1.2-.6 1.6 0 2.1 3.7 5.7 6.6 5.7 10.4 0 3.5-2.9 6.2-6.5 6.2z" opacity="0.75"/></svg>
+									{dewCount} {dewCount === 1 ? 'visitor' : 'visitors'} sat with this memory
+								</span>
+							{/if}
+							{#if !$isAdmin}
+								<button class="dew-gift-btn" class:gifted={dewGifted} onclick={handleDewGift} disabled={dewGifted || dewGifting}>
+									{dewGifted ? 'you were here' : 'leave a dewdrop'}
+								</button>
+							{/if}
+						</div>
+					{/if}
 
 					<div class="mood-bars">
 						{#each moodAxes as axis}
@@ -669,7 +956,7 @@
 								<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 								<div class="img-wrap">
 								<img
-									src="/api/images/{img}"
+									src="/api/images/{img}?size=thumb"
 									alt=""
 									class="strip-img"
 									onload={(e) => { (e.currentTarget as HTMLElement).parentElement!.classList.add('img-loaded'); }}
@@ -688,6 +975,80 @@
 					{#if renderedHtml}
 						<div class="journal-text" transition:fade={{ duration: 600 }}>
 							{@html renderedHtml}
+						</div>
+					{/if}
+
+					{#if hasTraces}
+						<div class="traces" transition:fade={{ duration: 400 }}>
+							{#if gratitudeTraceLines.length > 0}
+								<div class="trace trace-gratitude">
+									<button
+										class="dew-dots"
+										onclick={() => (gratitudeOpen = !gratitudeOpen)}
+										aria-expanded={gratitudeOpen}
+										aria-label="small gratitudes from that day"
+										title={gratitudeTraceLines.join('\n')}
+									>
+										{#each gratitudeTraceLines as line, i (i)}
+											<span class="dew-dot" title={line}></span>
+										{/each}
+										<span class="trace-label">small gratitudes</span>
+									</button>
+									{#if $isAdmin && gratitudeTrace}
+										<button
+											class="trace-delete"
+											onclick={() => handleDeleteAttachment(gratitudeTrace!)}
+											disabled={deletingAttachmentId !== null}
+											aria-label="remove gratitudes"
+										>&times;</button>
+									{/if}
+								</div>
+								{#if gratitudeOpen}
+									<ul class="gratitude-lines" transition:fade={{ duration: 200 }}>
+										{#each gratitudeTraceLines as line, i (i)}
+											<li>{line}</li>
+										{/each}
+									</ul>
+								{/if}
+							{/if}
+
+							{#if voiceTrace}
+								<div class="trace trace-voice">
+									<div class="voice-inline">
+										<span class="trace-label">a voice from that day</span>
+										<audio controls preload="none" src="/api/media/{voiceTrace.filename}" class="voice-audio"></audio>
+									</div>
+									{#if $isAdmin}
+										<button
+											class="trace-delete"
+											onclick={() => handleDeleteAttachment(voiceTrace!)}
+											disabled={deletingAttachmentId !== null}
+											aria-label="remove voice note"
+										>&times;</button>
+									{/if}
+								</div>
+							{/if}
+
+							{#each doodleTraces as doodle (doodle.id)}
+								<div class="trace trace-doodle">
+									<!-- svelte-ignore a11y_click_events_have_key_events -->
+									<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+									<img
+										src="/api/images/{doodle.filename}?size=display"
+										alt="a little doodle from that day"
+										class="doodle-img"
+										onclick={(e) => { e.stopPropagation(); doodleView = doodle.filename ?? null; }}
+									/>
+									{#if $isAdmin}
+										<button
+											class="trace-delete"
+											onclick={() => handleDeleteAttachment(doodle)}
+											disabled={deletingAttachmentId !== null}
+											aria-label="remove doodle"
+										>&times;</button>
+									{/if}
+								</div>
+							{/each}
 						</div>
 					{/if}
 					</div>
@@ -713,6 +1074,10 @@
 							<button class="share-btn" onclick={exportFlowerCard} aria-label="Save">
 								<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
 								<span class="btn-label">save</span>
+							</button>
+							<button class="share-btn" onclick={handlePostcard} disabled={sendingPostcard} aria-label="Send a postcard" title="send a postcard">
+								<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 8l10 6 10-6"/></svg>
+								<span class="btn-label">{sendingPostcard ? 'composing…' : 'send a postcard'}</span>
 							</button>
 							{#if $isAdmin}
 								<button class="share-btn delete-btn" onclick={handleDelete} disabled={deleting} aria-label="Delete">
@@ -758,11 +1123,21 @@
 		</div>
 	{/if}
 
+	{#if doodleView}
+		<!-- svelte-ignore a11y_click_events_have_key_events -->
+		<!-- svelte-ignore a11y_no_static_element_interactions -->
+		<div class="lightbox" transition:fade={{ duration: 200 }} onclick={() => (doodleView = null)}>
+			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+			<img src="/api/images/{doodleView}?size=display" alt="" class="lightbox-img doodle-lightbox-img" onclick={(e) => e.stopPropagation()} />
+			<button class="lightbox-close" onclick={() => (doodleView = null)}>&times;</button>
+		</div>
+	{/if}
+
 	{#if lightboxOpen && entry?.images}
 		<!-- svelte-ignore a11y_click_events_have_key_events -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div class="lightbox" transition:fade={{ duration: 200 }} onclick={() => (lightboxOpen = false)}>
-			<img src="/api/images/{entry.images[lightboxIndex]}" alt="" class="lightbox-img" onclick={(e) => e.stopPropagation()} />
+			<img src="/api/images/{entry.images[lightboxIndex]}?size=display" alt="" class="lightbox-img" onclick={(e) => e.stopPropagation()} />
 			<span class="lightbox-counter">{lightboxIndex + 1} / {entry.images.length}</span>
 			<button class="lightbox-close" onclick={() => (lightboxOpen = false)}>&times;</button>
 			{#if entry.images.length > 1}
@@ -771,6 +1146,15 @@
 			{/if}
 		</div>
 	{/if}
+
+	<Dialog open={confirmDeleteOpen} onclose={() => (confirmDeleteOpen = false)} label="delete flower" size="sm">
+		<h2 class="dialog-heading">let this flower go?</h2>
+		<p class="dialog-note">{entry.flowerName} and its memory will be gone for good.</p>
+		{#snippet footer()}
+			<Button variant="ghost" onclick={() => (confirmDeleteOpen = false)}>keep it</Button>
+			<Button variant="primary" disabled={deleting} onclick={confirmDelete}>let it go</Button>
+		{/snippet}
+	</Dialog>
 {/if}
 
 <style>
@@ -823,6 +1207,9 @@
 	}
 
 	.top-date {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
 		font-size: 15px;
 		color: var(--ui-text-soft, var(--ui-text-muted));
 		letter-spacing: 0.3px;
@@ -1091,6 +1478,316 @@
 		color: var(--ui-text-muted);
 		letter-spacing: 0.5px;
 		margin-bottom: 14px;
+	}
+
+	/* ─── rarity + companion lines ─── */
+	.mutation-line {
+		font-size: 11px;
+		text-align: center;
+		letter-spacing: 0.8px;
+		margin-bottom: 4px;
+		background: linear-gradient(
+			100deg,
+			var(--ui-text-muted) 30%,
+			#e8f0fa 50%,
+			var(--ui-text-muted) 70%
+		);
+		background-size: 250% 100%;
+		-webkit-background-clip: text;
+		background-clip: text;
+		color: transparent;
+		animation: mutation-shimmer 4s linear infinite;
+	}
+
+	@keyframes mutation-shimmer {
+		from {
+			background-position: 125% 0;
+		}
+		to {
+			background-position: -125% 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.mutation-line {
+			animation: none;
+			background: none;
+			color: var(--ui-text-muted);
+		}
+	}
+
+	.companion-line {
+		font-size: 11px;
+		font-style: italic;
+		text-align: center;
+		color: var(--ui-text-muted);
+		letter-spacing: 0.5px;
+		margin-bottom: 4px;
+	}
+
+	/* ─── dew gifts ─── */
+	.dew-section {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 6px;
+		margin: -6px 0 14px;
+	}
+
+	.dew-line {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		font-size: 11px;
+		color: var(--ui-text-muted);
+		letter-spacing: 0.4px;
+	}
+	.dew-line :global(svg) {
+		color: rgba(150, 200, 230, 0.85);
+		flex-shrink: 0;
+	}
+
+	.dew-gift-btn {
+		font-family: inherit;
+		font-size: 11px;
+		padding: 4px 12px;
+		border: 1px solid var(--ui-divider);
+		border-radius: 999px;
+		background: var(--ui-bar-bg, rgba(255, 255, 255, 0.06));
+		color: var(--ui-text-soft);
+		letter-spacing: 0.4px;
+		cursor: var(--cursor-pointer, pointer);
+		transition: background 0.2s, color 0.2s;
+	}
+	.dew-gift-btn:hover:not(:disabled) {
+		background: var(--ui-divider);
+		color: var(--ui-text);
+	}
+	.dew-gift-btn:disabled {
+		cursor: default;
+	}
+	.dew-gift-btn.gifted {
+		color: var(--ui-text-muted);
+		border-color: transparent;
+		background: none;
+	}
+	.dew-gift-btn:disabled:not(.gifted) {
+		opacity: 0.5;
+	}
+
+	.dew-settle {
+		position: absolute;
+		left: 50%;
+		top: 6%;
+		width: 10px;
+		height: 12px;
+		border-radius: 50% 50% 50% 50% / 62% 62% 38% 38%;
+		background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.9), rgba(150, 200, 230, 0.55));
+		box-shadow: 0 0 8px rgba(150, 200, 230, 0.5);
+		pointer-events: none;
+		z-index: 2;
+		animation: dew-settle 1.3s ease-in forwards;
+	}
+
+	@keyframes dew-settle {
+		0% {
+			top: 6%;
+			opacity: 0;
+			transform: translateX(-50%) scale(0.8);
+		}
+		20% {
+			opacity: 1;
+		}
+		75% {
+			top: 52%;
+			transform: translateX(-50%) scale(1);
+		}
+		88% {
+			transform: translateX(-50%) scale(1.5, 0.5);
+		}
+		100% {
+			top: 54%;
+			opacity: 0;
+			transform: translateX(-50%) scale(1.9, 0.35);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.dew-settle {
+			animation: dew-settle-still 1.3s ease forwards;
+		}
+		@keyframes dew-settle-still {
+			0% {
+				top: 52%;
+				opacity: 0;
+			}
+			30% {
+				opacity: 1;
+			}
+			100% {
+				top: 52%;
+				opacity: 0;
+			}
+		}
+	}
+
+	.day-color-swatch {
+		width: 12px;
+		height: 12px;
+		border-radius: 50%;
+		flex-shrink: 0;
+		border: 1px solid var(--ui-card-border, rgba(255, 255, 255, 0.2));
+		cursor: help;
+	}
+
+	.mood-word-chips {
+		display: flex;
+		justify-content: center;
+		flex-wrap: wrap;
+		gap: 5px;
+		margin-bottom: 4px;
+	}
+
+	.mood-word-chip {
+		font-size: 10px;
+		line-height: 1;
+		padding: 4px 9px;
+		border-radius: 999px;
+		border: 1px solid hsl(var(--hue) 55% 55% / 0.55);
+		color: var(--ui-text-soft);
+		letter-spacing: 0.4px;
+		box-shadow:
+			0 0 8px hsl(var(--hue) 70% 55% / 0.3),
+			inset 0 0 5px hsl(var(--hue) 70% 55% / 0.12);
+	}
+
+	/* ─── quiet traces (gratitude / voice / doodle) ─── */
+	.traces {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		margin-top: 4px;
+		padding: 10px 0 16px;
+		border-top: 1px dashed var(--ui-divider);
+	}
+
+	.trace {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	.trace-label {
+		font-size: 10px;
+		text-transform: lowercase;
+		letter-spacing: 1px;
+		color: var(--ui-text-muted);
+	}
+
+	.trace-delete {
+		background: none;
+		border: none;
+		font-size: 14px;
+		line-height: 1;
+		padding: 2px 5px;
+		color: var(--ui-text-muted);
+		cursor: var(--cursor-pointer, pointer);
+		opacity: 0.5;
+		transition: opacity 0.2s, color 0.2s;
+		flex-shrink: 0;
+	}
+	.trace-delete:hover:not(:disabled) {
+		opacity: 1;
+		color: #e55;
+	}
+	.trace-delete:disabled {
+		opacity: 0.25;
+		cursor: default;
+	}
+
+	.dew-dots {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		padding: 4px 6px;
+		border: none;
+		border-radius: 8px;
+		background: none;
+		cursor: var(--cursor-pointer, pointer);
+		transition: background 0.2s;
+	}
+	.dew-dots:hover {
+		background: var(--ui-bar-bg, rgba(255, 255, 255, 0.06));
+	}
+
+	.dew-dot {
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.8), rgba(150, 200, 230, 0.5));
+		box-shadow: 0 0 6px rgba(150, 200, 230, 0.4);
+		transition: transform 0.2s;
+	}
+	.dew-dots:hover .dew-dot {
+		transform: scale(1.25);
+	}
+
+	.gratitude-lines {
+		margin: 0;
+		padding: 0 0 0 14px;
+		list-style: none;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+	.gratitude-lines li {
+		font-size: 12px;
+		color: var(--ui-text-soft);
+		line-height: 1.5;
+	}
+	.gratitude-lines li::before {
+		content: '· ';
+		color: var(--ui-text-muted);
+	}
+
+	.voice-inline {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		flex: 1;
+		min-width: 0;
+	}
+
+	.voice-audio {
+		height: 32px;
+		width: 100%;
+		max-width: 320px;
+	}
+
+	.trace-doodle {
+		align-items: flex-start;
+	}
+
+	.doodle-img {
+		max-width: 240px;
+		max-height: 150px;
+		border-radius: 6px;
+		border: 1px solid var(--ui-divider);
+		background: rgba(255, 255, 255, 0.85);
+		padding: 6px;
+		box-sizing: border-box;
+		transform: rotate(-1deg);
+		cursor: var(--cursor-pointer, pointer);
+		transition: transform 0.2s;
+	}
+	.doodle-img:hover {
+		transform: rotate(0deg) scale(1.02);
+	}
+
+	.doodle-lightbox-img {
+		background: rgba(255, 255, 255, 0.92);
+		padding: 16px;
+		box-sizing: border-box;
 	}
 
 	.smell-btn {
@@ -1648,6 +2345,21 @@
 	}
 	.song-play-btn.playing {
 		color: var(--ui-text);
+	}
+
+	.dialog-heading {
+		font-weight: 400;
+		font-size: 18px;
+		margin: 0 0 10px;
+		letter-spacing: 1px;
+		color: var(--ui-text);
+	}
+
+	.dialog-note {
+		font-size: 13px;
+		color: var(--ui-text-muted);
+		margin: 0;
+		line-height: 1.6;
 	}
 
 </style>

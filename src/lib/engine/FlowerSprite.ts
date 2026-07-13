@@ -1,12 +1,16 @@
-import { Container, Sprite, Texture, BufferImageSource, Graphics, type Renderer } from 'pixi.js';
+import { Container, Sprite, Texture, Graphics, type Renderer } from 'pixi.js';
 import type { JournalEntry, FlowerDNA } from '$lib/types.js';
-import { generateFlowerDNA } from '$lib/generation/FlowerDNA.js';
-import { renderFlower, renderFlowerFrame } from '$lib/generation/PixelArtRenderer.js';
+import { generateFlowerDNA, getGrowthFactor, getMutation } from '$lib/generation/FlowerDNA.js';
+import { mulberry32, hashString } from '$lib/generation/SeededRandom.js';
+import { flowerTextureCache } from '$lib/generation/TextureCache.js';
 
 const PIXEL_SCALE = 4;
 const ANIM_FRAMES = 4;
 const SPARKLE_COUNT = 8;
-let textureIdCounter = 0;
+/** v2 aging threshold — flowers older than a year earn some character */
+const AGED_DAYS = 365;
+/** Gentle sepia deepen for aged v2 flowers (multiplied over the raster) */
+const AGED_TINT = 0xe8e0d6;
 
 
 interface Sparkle {
@@ -24,6 +28,7 @@ export class FlowerSprite {
 	private sprite: Sprite;
 	private sparkleGfx: Graphics;
 	private textures: Texture[] = [];
+	private textureCacheKey: string | null = null;
 	private animPhase: number;
 	private animSpeed: number;
 	private hoverScale = 1;
@@ -38,6 +43,10 @@ export class FlowerSprite {
 	private shrinkStarted = false;
 	private sparkles: Sparkle[] = [];
 	private sparkleAlpha = 0;
+	/** Persistent aged lean in radians (±4°), 0 for v1 / young flowers */
+	private ageLean = 0;
+	/** Soft glow layer for the 'moonlit glow' mutation (v2 only) */
+	private glowGfx: Graphics | null = null;
 
 	/** Temporary scale multiplier used by MidnightBloom and TitleWave effects */
 	bloomScale = 1;
@@ -60,43 +69,74 @@ export class FlowerSprite {
 
 	onClick: ((entry: JournalEntry) => void) | null = null;
 
-	constructor(entry: JournalEntry) {
+	constructor(entry: JournalEntry, opts?: { hybridPartnerSeed?: number }) {
 		this.entry = entry;
-		this.dna = generateFlowerDNA(entry.mood, entry.flowerSeed);
+		// SACRED RULE: everything living (growth, hybrids, mutations, aging,
+		// companion tint) gates on dnaVersion >= 2. v1 / missing version takes
+		// the exact legacy path and renders pixel-identical forever.
+		const version = entry.dnaVersion ?? 1;
+		const isV2 = version >= 2;
+		// "color of the day" tints only the accent gene; undefined leaves v1 DNA untouched
+		const accentOverride = entry.color ?? undefined;
+		const hybridPartnerSeed = isV2 ? (opts?.hybridPartnerSeed ?? 0) : 0;
+		this.dna = isV2
+			? generateFlowerDNA(entry.mood, entry.flowerSeed, accentOverride, {
+					hybrid: hybridPartnerSeed ? { partnerSeed: hybridPartnerSeed } : undefined,
+					author: entry.author
+				})
+			: generateFlowerDNA(entry.mood, entry.flowerSeed, accentOverride);
 		this.container = new Container();
 
 		// Random animation timing per flower (ensure positive values for negative seeds)
 		this.animPhase = (((entry.flowerSeed % 1000) + 1000) % 1000) / 1000 * 100;
 		this.animSpeed = 0.06 + (((entry.flowerSeed % 500) + 500) % 500) / 500 * 0.08;
 
-		// Render base flower + animation frames
-		const base = renderFlower(this.dna);
-
-		for (let f = 0; f < ANIM_FRAMES; f++) {
-			const frame = f === 0 ? base : renderFlowerFrame(base, f, entry.flowerSeed);
-			this.textures.push(this.pixelsToTexture(frame.pixels, frame.width, frame.height));
+		// GROWTH (v2): raster with the growth-scaled effective bloom. Computed
+		// once at construction — sessions are short, so lazily re-checking the
+		// bucket mid-session buys nothing; the next visit re-rasters at the new
+		// bucket, and the shared bloom bucket caps a flower at 8 rasters total.
+		let ageDays = 0;
+		let renderDna = this.dna;
+		if (isV2) {
+			ageDays = (Date.now() - entry.createdAt) / 86400000;
+			const growthFactor = getGrowthFactor(ageDays);
+			if (growthFactor < 1) {
+				renderDna = { ...this.dna, bloomState: this.dna.bloomState * growthFactor };
+			}
 		}
+
+		// Fetch shared, pre-baked frame textures from the cache (rendered on
+		// first acquire; identical mood+seed flowers share one texture set)
+		const cached = flowerTextureCache.acquire(
+			entry.mood,
+			entry.flowerSeed,
+			renderDna,
+			accentOverride,
+			isV2
+				? { dnaVersion: version, hybridPartnerSeed, companion: entry.author === 'companion' }
+				: undefined
+		);
+		this.textureCacheKey = cached.key;
+		this.textures = cached.textures;
 
 		this.sprite = new Sprite(this.textures[0]);
 		this.sprite.scale.set(PIXEL_SCALE);
 		this.sprite.anchor.set(0.5, 1);
 
-		// Find actual top of visible pixels for accurate label placement & hitbox
-		let topPixelY = 0;
-		const px = base.pixels;
-		const w = base.width;
-		const h = base.height;
-		for (let y = 0; y < h; y++) {
-			let hasPixel = false;
-			for (let x = 0; x < w; x++) {
-				if (px[(y * w + x) * 4 + 3] > 0) { hasPixel = true; break; }
-			}
-			if (hasPixel) { topPixelY = y; break; }
+		// AGING (v2, > ~1 year): transform-level character only — a persistent
+		// seeded lean (±4°) and a very slight tint deepen. Never touches the
+		// raster, so the cache key is unaffected.
+		if (isV2 && ageDays > AGED_DAYS) {
+			const arng = mulberry32(hashString(`age:${entry.flowerSeed}`));
+			this.ageLean = ((arng() * 2 - 1) * 4 * Math.PI) / 180;
+			this.sprite.tint = AGED_TINT;
 		}
-		// Height from bottom (anchor) to top visible pixel
-		this.flowerHeight = (h - topPixelY) * PIXEL_SCALE;
 
-		this.hitWidth = base.width * PIXEL_SCALE * 0.5;
+		// Height from bottom (anchor) to top visible pixel — cached alongside
+		// the textures so identical flowers skip the pixel scan too
+		this.flowerHeight = (cached.height - cached.topPixelY) * PIXEL_SCALE;
+
+		this.hitWidth = cached.width * PIXEL_SCALE * 0.5;
 		this.hitHeight = this.flowerHeight * 0.8;
 
 		// Sparkle particles for hover indication
@@ -113,25 +153,21 @@ export class FlowerSprite {
 
 		this.sparkleGfx.visible = false;
 		this.container.addChild(this.sparkleGfx);
-		this.container.addChild(this.sprite);
-	}
 
-	private pixelsToTexture(pixels: Uint8ClampedArray, w: number, h: number): Texture {
-		// Upload raw RGBA pixel data directly to WebGL via BufferImageSource
-		// This bypasses HTMLCanvasElement entirely, avoiding canvas GC issues
-		const buffer = new Uint8Array(pixels.length);
-		buffer.set(pixels);
-		const source = new BufferImageSource({
-			resource: buffer,
-			width: w,
-			height: h,
-			format: 'rgba8unorm',
-			scaleMode: 'nearest',
-			resolution: 1,
-			label: `flower-tex-${textureIdCounter++}`,
-			autoGenerateMipmaps: false
-		});
-		return new Texture({ source });
+		// RARITY (v2): 'moonlit glow' gets a soft additive halo behind the
+		// flower head that pulses gently in update(). Raster untouched.
+		if (isV2 && getMutation({ flowerSeed: entry.flowerSeed, dnaVersion: version })?.id === 'moonlit-glow') {
+			const headRatio = Math.min(1, this.dna.stemHeight / 24);
+			const glowY = -this.sprite.height * (0.25 + headRatio * 0.3);
+			const radius = Math.max(16, this.flowerHeight * 0.35);
+			this.glowGfx = new Graphics();
+			this.glowGfx.circle(0, glowY, radius).fill({ color: 0xcfe8ff, alpha: 1 });
+			this.glowGfx.blendMode = 'add';
+			this.glowGfx.alpha = 0.1;
+			this.container.addChild(this.glowGfx);
+		}
+
+		this.container.addChild(this.sprite);
 	}
 
 	setPosition(x: number, y: number) {
@@ -223,39 +259,52 @@ export class FlowerSprite {
 		const sleepScale = 1 - this.sleepFactor * this.dna.bloomState * 0.08;
 		this.container.scale.set(this.hoverScale * breathe * this.bloomScale * sleepScale);
 
-		// Sway + wind
+		// Sway + wind (+ the persistent aged lean, 0 for v1 / young flowers)
 		const swayAmount = 0.02 * (1 - this.dna.stemCurve * 0.5);
-		this.container.rotation = Math.sin(time * 0.8 + this.entry.flowerSeed) * swayAmount + this.windLean;
+		this.container.rotation =
+			Math.sin(time * 0.8 + this.entry.flowerSeed) * swayAmount + this.windLean + this.ageLean;
 
 		// Pixel animation frames (safe modulo to avoid negative indices)
 		const rawFrame = (time * this.animSpeed + this.animPhase) % ANIM_FRAMES;
 		const frameIdx = ((Math.floor(rawFrame) % ANIM_FRAMES) + ANIM_FRAMES) % ANIM_FRAMES;
 		this.sprite.texture = this.textures[frameIdx];
 
+		// Moonlit-glow mutation: soft halo pulse (v2 only; null otherwise)
+		if (this.glowGfx) {
+			this.glowGfx.alpha = 0.08 + 0.06 * (0.5 + 0.5 * Math.sin(time * 1.3 + this.animPhase));
+		}
+
 		// Sparkle hover effect — fade in/out
 		const targetAlpha = this.isHovered ? 1 : 0;
 		this.sparkleAlpha += (targetAlpha - this.sparkleAlpha) * 0.12;
 
-		this.sparkleGfx.clear();
-		this.sparkleGfx.visible = this.sparkleAlpha > 0.01;
-		if (this.sparkleAlpha > 0.01) {
-			// Center sparkles on the flower head — shorter stems = lower center
-			const headRatio = Math.min(1, this.dna.stemHeight / 24);
-			const centerY = -this.sprite.height * (0.25 + headRatio * 0.3);
-			for (const sp of this.sparkles) {
-				const a = sp.angle + time * sp.speed;
-				const pulse = 0.5 + 0.5 * Math.sin(time * 3 + sp.phase);
-				const r = sp.dist + Math.sin(time * 2 + sp.phase) * 6;
-				const sx = Math.cos(a) * r;
-				const sy = centerY + Math.sin(a) * r * 0.6;
-				const size = sp.size * (0.5 + pulse * 0.5);
-				const alpha = this.sparkleAlpha * (0.4 + pulse * 0.6);
-
-				// Draw a small cross/star shape
-				this.sparkleGfx.rect(sx - size, sy - 1, size * 2, 2);
-				this.sparkleGfx.rect(sx - 1, sy - size, 2, size * 2);
-				this.sparkleGfx.fill({ color: 0xffffff, alpha });
+		// Skip all Graphics work while sparkles are fully faded out
+		if (this.sparkleAlpha <= 0.01) {
+			if (this.sparkleGfx.visible) {
+				this.sparkleGfx.clear();
+				this.sparkleGfx.visible = false;
 			}
+			return;
+		}
+
+		this.sparkleGfx.clear();
+		this.sparkleGfx.visible = true;
+		// Center sparkles on the flower head — shorter stems = lower center
+		const headRatio = Math.min(1, this.dna.stemHeight / 24);
+		const centerY = -this.sprite.height * (0.25 + headRatio * 0.3);
+		for (const sp of this.sparkles) {
+			const a = sp.angle + time * sp.speed;
+			const pulse = 0.5 + 0.5 * Math.sin(time * 3 + sp.phase);
+			const r = sp.dist + Math.sin(time * 2 + sp.phase) * 6;
+			const sx = Math.cos(a) * r;
+			const sy = centerY + Math.sin(a) * r * 0.6;
+			const size = sp.size * (0.5 + pulse * 0.5);
+			const alpha = this.sparkleAlpha * (0.4 + pulse * 0.6);
+
+			// Draw a small cross/star shape
+			this.sparkleGfx.rect(sx - size, sy - 1, size * 2, 2);
+			this.sparkleGfx.rect(sx - 1, sy - size, 2, size * 2);
+			this.sparkleGfx.fill({ color: 0xffffff, alpha });
 		}
 	}
 
@@ -274,8 +323,14 @@ export class FlowerSprite {
 	}
 
 	destroy() {
-		for (const t of this.textures) t.destroy(true);
+		// Textures are shared and owned by the cache — release our reference
+		// instead of destroying them (other sprites may still use them)
+		if (this.textureCacheKey !== null) {
+			flowerTextureCache.release(this.textureCacheKey);
+			this.textureCacheKey = null;
+		}
 		this.textures = [];
+		// children:true does NOT destroy textures — cache retains ownership
 		this.container.destroy({ children: true });
 	}
 }

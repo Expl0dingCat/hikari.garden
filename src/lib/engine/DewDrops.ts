@@ -82,6 +82,6 @@ export class DewDrops {
 }
 
 function pseudoRandom(seed: number): number {
-	let x = Math.sin(seed * 9301 + 49297) * 233280;
+	const x = Math.sin(seed * 9301 + 49297) * 233280;
 	return x - Math.floor(x);
 }

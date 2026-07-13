@@ -1,5 +1,5 @@
-#!/usr/bin/env node
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+﻿#!/usr/bin/env node
+import { writeFileSync, existsSync, mkdirSync } from 'fs';
 import { createInterface } from 'readline';
 import { hashSync } from 'bcryptjs';
 
@@ -39,6 +39,7 @@ PUBLIC_OWNER_TIMEZONE_LABEL=${tzLabel}
 SPOTIFY_CLIENT_ID=${spotifyId}
 SPOTIFY_CLIENT_SECRET=${spotifySecret}
 PUBLIC_ORIGINAL=false
+PUBLIC_SHOW_HELP=true
 `;
 
 writeFileSync('.env', env);

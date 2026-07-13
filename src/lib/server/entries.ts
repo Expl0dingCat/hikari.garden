@@ -1,5 +1,5 @@
 import db from './db.js';
-import type { JournalEntry, MoodVector } from '$lib/types.js';
+import type { JournalEntry } from '$lib/types.js';
 
 interface EntryRow {
 	id: string;
@@ -13,6 +13,10 @@ interface EntryRow {
 	mood_tenderness: number;
 	mood_clarity: number;
 	mood_hope: number;
+	mood_words: string | null;
+	color: string | null;
+	author: string;
+	dna_version: number;
 	flower_seed: number;
 	flower_name: string;
 	tags: string | null;
@@ -38,6 +42,10 @@ function rowToEntry(row: EntryRow): JournalEntry {
 			clarity: row.mood_clarity,
 			hope: row.mood_hope
 		},
+		moodWords: row.mood_words ? JSON.parse(row.mood_words) : undefined,
+		color: row.color ?? undefined,
+		author: row.author === 'companion' ? 'companion' : 'owner',
+		dnaVersion: row.dna_version || 1,
 		flowerSeed: row.flower_seed,
 		flowerName: row.flower_name,
 		tags: row.tags ? JSON.parse(row.tags) : undefined,
@@ -52,13 +60,21 @@ function rowToEntry(row: EntryRow): JournalEntry {
 const stmts = {
 	getAll: db.prepare('SELECT * FROM entries ORDER BY date ASC'),
 	getById: db.prepare('SELECT * FROM entries WHERE id = ?'),
-	getByDate: db.prepare('SELECT * FROM entries WHERE date = ?'),
+	// Owner and companion can both plant on one date — prefer the owner's
+	// entry, then the earliest, so "today's flower" is deterministic.
+	getByDate: db.prepare(`
+		SELECT * FROM entries WHERE date = ?
+		ORDER BY CASE WHEN author = 'owner' THEN 0 ELSE 1 END, created_at ASC
+		LIMIT 1
+	`),
 	insert: db.prepare(`
 		INSERT INTO entries (id, date, created_at, updated_at, title, text,
 			mood_joy, mood_energy, mood_tenderness, mood_clarity, mood_hope,
+			mood_words, color, author, dna_version,
 			flower_seed, flower_name, tags, weather, images, song)
 		VALUES (@id, @date, @created_at, @updated_at, @title, @text,
 			@mood_joy, @mood_energy, @mood_tenderness, @mood_clarity, @mood_hope,
+			@mood_words, @color, @author, @dna_version,
 			@flower_seed, @flower_name, @tags, @weather, @images, @song)
 	`),
 	update: db.prepare(`
@@ -66,10 +82,24 @@ const stmts = {
 			date = @date, updated_at = @updated_at, title = @title, text = @text,
 			mood_joy = @mood_joy, mood_energy = @mood_energy,
 			mood_tenderness = @mood_tenderness, mood_clarity = @mood_clarity,
-			mood_hope = @mood_hope, flower_seed = @flower_seed,
+			mood_hope = @mood_hope, mood_words = @mood_words, color = @color,
+			flower_seed = @flower_seed,
 			flower_name = @flower_name, tags = @tags, weather = @weather, images = @images,
 			song = @song
 		WHERE id = @id
+	`),
+	search: db.prepare(`
+		SELECT e.* FROM entries e
+		JOIN entries_fts f ON e.id = f.id
+		WHERE entries_fts MATCH ?
+		ORDER BY rank
+		LIMIT 100
+	`),
+	searchLike: db.prepare(`
+		SELECT * FROM entries
+		WHERE title LIKE @q ESCAPE '\\' OR text LIKE @q ESCAPE '\\' OR tags LIKE @q ESCAPE '\\'
+		ORDER BY date DESC
+		LIMIT 100
 	`),
 	delete: db.prepare('DELETE FROM entries WHERE id = ?'),
 	smell: db.prepare('UPDATE entries SET smells = smells + 1 WHERE id = ? RETURNING smells'),
@@ -103,6 +133,10 @@ function entryToParams(entry: JournalEntry) {
 		mood_tenderness: entry.mood.tenderness,
 		mood_clarity: entry.mood.clarity,
 		mood_hope: entry.mood.hope,
+		mood_words: entry.moodWords?.length ? JSON.stringify(entry.moodWords) : null,
+		color: entry.color ?? null,
+		author: entry.author ?? 'owner',
+		dna_version: entry.dnaVersion ?? 1,
 		flower_seed: entry.flowerSeed,
 		flower_name: entry.flowerName,
 		tags: entry.tags ? JSON.stringify(entry.tags) : null,
@@ -110,6 +144,21 @@ function entryToParams(entry: JournalEntry) {
 		images: entry.images ? JSON.stringify(entry.images) : null,
 		song: entry.song ? JSON.stringify(entry.song) : null
 	};
+}
+
+/** Full-text search over title/text/tags. Word-prefix matching, ranked. */
+export function searchEntries(query: string): JournalEntry[] {
+	const words = query.split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, 8);
+	if (words.length === 0) return [];
+	const match = words.map((w) => `"${w.replace(/"/g, '""')}"*`).join(' ');
+	const results = (stmts.search.all(match) as EntryRow[]).map(rowToEntry);
+	if (results.length > 0) return results;
+	// FTS prefix terms only match token starts, which misses words inside
+	// unspaced CJK runs (unicode61 indexes a whole run as one token). Fall
+	// back to a plain substring scan so those queries still find entries.
+	const escaped = query.trim().replace(/[\\%_]/g, (c) => '\\' + c);
+	if (!escaped) return [];
+	return (stmts.searchLike.all({ q: `%${escaped}%` }) as EntryRow[]).map(rowToEntry);
 }
 
 export function createEntry(entry: JournalEntry): JournalEntry {

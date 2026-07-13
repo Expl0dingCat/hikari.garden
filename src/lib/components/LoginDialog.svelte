@@ -1,6 +1,9 @@
 <script lang="ts">
-	import { fade } from 'svelte/transition';
-	import { isAdmin, cursorDefault, cursorPointer } from '$lib/stores/garden.js';
+	import Dialog from '$lib/components/ui/Dialog.svelte';
+	import Field from '$lib/components/ui/Field.svelte';
+	import Button from '$lib/components/ui/Button.svelte';
+	import { isAdmin, userRole } from '$lib/stores/garden.js';
+
 	interface Props {
 		onclose: () => void;
 	}
@@ -24,7 +27,12 @@
 			});
 
 			if (res.ok) {
-				isAdmin.set(true);
+				const data = await res.json().catch(() => null);
+				// companion sessions are not admin — keep owner-only UI hidden,
+				// but companions still get the planting UI via userRole
+				const role = data?.role === 'owner' || data?.role === 'companion' ? data.role : null;
+				isAdmin.set(role === 'owner');
+				userRole.set(role);
 				onclose();
 			} else {
 				error = 'Invalid password';
@@ -36,59 +44,35 @@
 			loading = false;
 		}
 	}
-
-	function handleKeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape') onclose();
-	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="overlay" style="cursor:{$cursorDefault}" transition:fade={{ duration: 200 }} onclick={onclose}>
-	<div class="dialog" onclick={(e) => e.stopPropagation()}>
+<Dialog open={true} {onclose} label="enter the garden" size="sm">
+	<div class="login-body">
 		<h2>enter the garden?</h2>
 		<form onsubmit={(e) => { e.preventDefault(); handleLogin(); }}>
-			<input
-				type="password"
-				bind:value={password}
-				placeholder="key"
-				class="password-input"
-				autofocus
-			/>
+			<Field label="key">
+				<!-- svelte-ignore a11y_autofocus -->
+				<input
+					type="password"
+					bind:value={password}
+					placeholder="key"
+					class="password-input"
+					autofocus
+				/>
+			</Field>
 			{#if error}
 				<div class="error">{error}</div>
 			{/if}
-			<button type="submit" disabled={loading}>
+			<Button variant="primary" type="submit" disabled={loading}>
 				{loading ? '...' : 'unlock'}
-			</button>
+			</Button>
 		</form>
 	</div>
-</div>
+</Dialog>
 
 <style>
-	.overlay {
-		position: fixed;
-		inset: 0;
-		z-index: 200;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		background: var(--ui-overlay);
-		backdrop-filter: blur(10px);
-		-webkit-backdrop-filter: blur(10px);
-	}
-
-	.dialog {
-		background: var(--ui-card);
-		border: 1px solid var(--ui-card-border);
-		border-radius: 20px;
-		padding: 36px 32px;
-		width: 300px;
+	.login-body {
 		text-align: center;
-		box-shadow: var(--ui-shadow);
-		color: var(--ui-text);
 	}
 
 	h2 {
@@ -105,6 +89,16 @@
 		gap: 12px;
 	}
 
+	/* keep the original centered, label-less look */
+	form :global(.field-label) {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+		white-space: nowrap;
+	}
+
 	.password-input {
 		font-family: inherit;
 		font-size: 14px;
@@ -116,31 +110,13 @@
 		text-align: center;
 		outline: none;
 		transition: border-color 0.2s;
+		width: 100%;
 	}
 	.password-input:focus {
 		border-color: var(--ui-input-focus);
 	}
 	.password-input::placeholder {
 		color: var(--ui-text-muted);
-	}
-
-	button {
-		font-family: inherit;
-		font-size: 13px;
-		padding: 10px 20px;
-		border: none;
-		border-radius: 10px;
-		background: var(--ui-accent);
-		color: #fff;
-		cursor: inherit;
-		letter-spacing: 0.5px;
-		transition: background 0.2s;
-	}
-	button:hover:not(:disabled) {
-		background: var(--ui-accent-hover);
-	}
-	button:disabled {
-		opacity: 0.4;
 	}
 
 	.error {

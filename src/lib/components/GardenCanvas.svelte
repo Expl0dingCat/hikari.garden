@@ -1,16 +1,18 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { GardenEngine } from '$lib/engine/GardenEngine.js';
-	import { monthEntries, selectedFlower, currentMonth, availableMonths, titleWaveTrigger, pendingDeepLink } from '$lib/stores/garden.js';
+	import { entries, monthEntries, selectedFlower, currentMonth, availableMonths, titleWaveTrigger, pendingDeepLink, STARRED_MONTH } from '$lib/stores/garden.js';
 	import { get } from 'svelte/store';
 	import type { JournalEntry } from '$lib/types.js';
 	import { generateHaiku } from '$lib/engine/HaikuGenerator.js';
+	import FlowerA11yList from '$lib/components/FlowerA11yList.svelte';
 	import { env } from '$env/dynamic/public';
 	let canvas: HTMLCanvasElement;
 	let engine: GardenEngine;
 
 	export function getEngine(): GardenEngine | null { return engine ?? null; }
 	let unsub: (() => void) | null = null;
+	let unsubAll: (() => void) | null = null;
 	let unsubWave: (() => void) | null = null;
 	let handleResize: (() => void) | null = null;
 
@@ -31,6 +33,23 @@
 
 	let loadedIds: string = '';
 
+	function formatMonthLabel(month: string): string {
+		if (month === STARRED_MONTH) return 'the starred garden';
+		const d = new Date(month + '-01T00:00:00');
+		return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }).toLowerCase();
+	}
+
+	let monthLabel = $derived(formatMonthLabel($currentMonth));
+	let canvasLabel = $derived(
+		`${$monthEntries.length} ${$monthEntries.length === 1 ? 'flower' : 'flowers'} blooming in ${monthLabel}`
+	);
+
+	function handleA11ySelect(entry: JournalEntry) {
+		if (!engine) return;
+		engine.centerOnFlower(entry.id);
+		engine.onFlowerClick?.(entry);
+	}
+
 	function formatTooltipDate(dateStr: string): string {
 		const d = new Date(dateStr + 'T00:00:00');
 		return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
@@ -40,6 +59,10 @@
 		engine = new GardenEngine();
 		engine.ownerTimezone = env.PUBLIC_OWNER_TIMEZONE || 'America/Toronto';
 		engine.init(canvas).then(() => {
+			if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+				engine.setQuality('low');
+			}
+
 			engine.onFlowerClick = (entry: JournalEntry) => {
 				selectedFlower.set(entry);
 			};
@@ -62,7 +85,7 @@
 							whisperText = generateHaiku(entry.mood, entry.flowerSeed);
 						} else if (entry.text) {
 							// Take first sentence or first 60 chars
-							const raw = entry.text.replace(/[#*_~`>\[\]]/g, '').trim();
+							const raw = entry.text.replace(/[#*_~`>[\]]/g, '').trim();
 							const firstSentence = raw.split(/[.!?\n]/)[0]?.trim();
 							whisperText = firstSentence
 								? firstSentence.slice(0, 60) + (firstSentence.length > 60 ? '...' : '')
@@ -95,6 +118,12 @@
 
 			// Wait one frame so the WebGL context is fully ready before loading textures
 			requestAnimationFrame(() => {
+				// Full, unfiltered entry list — streak, hybrid pairing, and the
+				// resurfacing petal must see every month, not just the loaded view
+				unsubAll = entries.subscribe((all) => {
+					engine.setAllEntries(all);
+				});
+
 				unsub = monthEntries.subscribe((e) => {
 					const newIds = e.map((x) => x.id).join(',');
 					if (newIds === loadedIds) {
@@ -106,12 +135,16 @@
 					const isFirstLoad = loadedIds.length === 0;
 					loadedIds = newIds;
 
-					// Set deep link before loadEntries so camera focuses on the right flower
+					// Consume a pending deep link on ANY load — echo visits switch
+					// months long after first load, not only on ?flower= entry
 					const deepId = get(pendingDeepLink);
-					if (deepId && isFirstLoad) {
+					if (deepId) {
+						// Always consume: a stale id left in the store would pop a
+						// phantom reveal the next time this component mounts
+						pendingDeepLink.set(null);
 						const target = e.find((entry) => entry.id === deepId);
 						if (target) {
-							pendingDeepLink.set(null);
+							// Set before loadEntries so the camera focuses on it
 							engine.deepLinkFlowerId = deepId;
 							// Open overlay immediately
 							selectedFlower.set(target);
@@ -139,6 +172,7 @@
 		return () => {
 			window.removeEventListener('resize', handleResize!);
 			unsub?.();
+			unsubAll?.();
 			unsubWave?.();
 		};
 	});
@@ -149,7 +183,10 @@
 </script>
 
 <div class="garden-wrapper">
-	<canvas bind:this={canvas}></canvas>
+	<FlowerA11yList entries={$monthEntries} {monthLabel} onSelect={handleA11ySelect} />
+
+	<!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
+	<canvas bind:this={canvas} role="img" aria-label={canvasLabel}></canvas>
 
 	{#each todayPins as pin (pin.entry.id)}
 		{#if !latestPin || !isLatestMonth || pin.entry.id !== latestPin.entry.id}

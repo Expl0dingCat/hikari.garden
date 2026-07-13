@@ -7,9 +7,11 @@
 	interface Props {
 		mood: MoodVector;
 		flowerSeed: number;
+		/** "color of the day" — overrides only the DNA accent gene */
+		color?: string | null;
 	}
 
-	let { mood, flowerSeed }: Props = $props();
+	let { mood, flowerSeed, color = null }: Props = $props();
 
 	let canvas: HTMLCanvasElement;
 	let flowerName = $state('');
@@ -18,7 +20,7 @@
 
 	$effect(() => {
 		if (!canvas) return;
-		const dna = generateFlowerDNA(mood, flowerSeed);
+		const dna = generateFlowerDNA(mood, flowerSeed, color ?? undefined);
 		const rendered = renderFlower(dna);
 		flowerName = generateFlowerName(mood, flowerSeed);
 

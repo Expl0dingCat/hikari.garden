@@ -1,4 +1,5 @@
 import { getSolarTimes } from './SolarTimes.js';
+import { dlog } from '$lib/debug.js';
 
 export type TimePhase = 'dawn' | 'day' | 'dusk' | 'night';
 
@@ -395,7 +396,7 @@ export function updateDocumentPhase(): TimePhase {
 	if (typeof document !== 'undefined') {
 		const prev = document.documentElement.dataset.phase;
 		document.documentElement.dataset.phase = phase;
-		console.log('[theme:updateDocumentPhase] phase=' + phase + ' prev=' + prev + ' h=' + new Date().getHours() + ':' + new Date().getMinutes());
+		dlog('[theme:updateDocumentPhase] phase=' + phase + ' prev=' + prev + ' h=' + new Date().getHours() + ':' + new Date().getMinutes());
 	}
 	return phase;
 }

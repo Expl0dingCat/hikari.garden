@@ -3,6 +3,9 @@
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<link rel="manifest" href="/manifest.webmanifest" />
+		<meta name="theme-color" content="#1a1a2e" />
+		<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
 		<script>
 			// Set body background + data-phase BEFORE anything renders.
 			// Prevents color/theme flash from SSR timezone mismatch.
@@ -36,10 +39,11 @@
 				else if (fh >= duskStart && fh < duskEnd) { bg = '#d1c4e9'; phase = 'dusk'; }
 				document.documentElement.dataset.phase = phase;
 				document.documentElement.style.cssText = 'background:' + bg + ' !important';
-				console.log('[theme:inline] phase=' + phase + ' fh=' + fh.toFixed(2) + ' sr=' + sr.toFixed(2) + ' ss=' + ss.toFixed(2));
+				var dbg = false; try { dbg = localStorage.getItem('hikari-debug') === '1'; } catch (e) {}
+				if (dbg) console.log('[theme:inline] phase=' + phase + ' fh=' + fh.toFixed(2) + ' sr=' + sr.toFixed(2) + ' ss=' + ss.toFixed(2));
 				document.addEventListener('DOMContentLoaded', function() {
 					document.body.style.background = bg;
-					console.log('[theme:DOMContentLoaded] html.dataset.phase=' + document.documentElement.dataset.phase);
+					if (dbg) console.log('[theme:DOMContentLoaded] html.dataset.phase=' + document.documentElement.dataset.phase);
 				});
 			})();
 		</script>

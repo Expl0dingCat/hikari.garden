@@ -4,13 +4,16 @@
 	import JournalEditor from '$lib/components/JournalEditor.svelte';
 	import LoginDialog from '$lib/components/LoginDialog.svelte';
 	import GardenStats from '$lib/components/GardenStats.svelte';
-	import { entries, isAdmin, cursorDefault, cursorPointer, currentMonth, availableMonths, monthEntries, titleWaveTrigger, STARRED_MONTH, selectedFlower, pendingDeepLink } from '$lib/stores/garden.js';
+	import AudioToggle from '$lib/components/AudioToggle.svelte';
+	import { ambientAudio } from '$lib/audio/AmbientAudio.js';
+	import { entries, isAdmin, userRole, canPlant, cursorDefault, cursorPointer, currentMonth, availableMonths, titleWaveTrigger, STARRED_MONTH, selectedFlower, pendingDeepLink } from '$lib/stores/garden.js';
 	import { page } from '$app/stores';
 	import { updateDocumentPhase, type TimePhase } from '$lib/engine/TimeOfDay.js';
+	import { dlog } from '$lib/debug.js';
 	import { initSolarTimes } from '$lib/engine/SolarTimes.js';
 	import { env } from '$env/dynamic/public';
 	import type { PageData } from './$types.js';
-	import type { MoodVector } from '$lib/types.js';
+	import type { JournalEntry, MoodVector } from '$lib/types.js';
 	import { fade, fly } from 'svelte/transition';
 	import { onMount } from 'svelte';
 
@@ -25,7 +28,7 @@
 
 	onMount(() => {
 		phase = updateDocumentPhase();
-		console.log('[theme:onMount] phase=' + phase + ' html.dataset.phase=' + document.documentElement.dataset.phase);
+		dlog('[theme:onMount] phase=' + phase + ' html.dataset.phase=' + document.documentElement.dataset.phase);
 		// Fetch IP-based solar times; when resolved, re-update phase
 		initSolarTimes(() => { phase = updateDocumentPhase(); });
 		// Re-check phase every minute for natural transitions
@@ -95,10 +98,11 @@
 		if (target) {
 			deepLinked = true;
 			showWelcome = false;
+			// Tell GardenCanvas to center + open this flower after it loads —
+			// set BEFORE currentMonth so the month-switch load sees it
+			pendingDeepLink.set(target.id);
 			// Switch to the flower's month so it's in the garden
 			currentMonth.set(target.date.slice(0, 7));
-			// Tell GardenCanvas to center + open this flower after it loads
-			pendingDeepLink.set(target.id);
 			// Clean the URL
 			history.replaceState({}, '', '/');
 		}
@@ -138,7 +142,7 @@
 		sessionStorage.setItem('hikari-otd-dismissed', '1');
 	}
 
-	async function handleSubmit(entry: { title: string; text: string; mood: MoodVector; date: string; tags: string[]; weather?: import('$lib/types.js').Weather; images?: string[]; song?: import('$lib/types.js').Song; flowerSeed?: number }) {
+	async function handleSubmit(entry: { title: string; text: string; mood: MoodVector; date: string; tags: string[]; weather?: import('$lib/types.js').Weather; images?: string[]; song?: import('$lib/types.js').Song; flowerSeed?: number; moodWords?: string[]; color?: string }): Promise<JournalEntry> {
 		const res = await fetch('/api/entries', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -146,13 +150,31 @@
 		});
 
 		if (res.ok) {
-			const newEntry = await res.json();
+			const newEntry: JournalEntry = await res.json();
 			entries.update((e) => [...e, newEntry]);
 			// Switch to the new entry's month
 			currentMonth.set(newEntry.date.slice(0, 7));
+			// Returned so the editor can attach captures to the new entry
+			return newEntry;
 		} else {
 			const err = await res.json();
 			throw new Error(err.error || 'Failed to save entry');
+		}
+	}
+
+	/** Navigate to an echoed flower: close overlays, then reuse the deep-link mechanics */
+	function visitEchoEntry(target: JournalEntry) {
+		showEditor = false;
+		if ($currentMonth === target.date.slice(0, 7)) {
+			// Already looking at that month — the flower is in the garden, open it
+			selectedFlower.set(target);
+		} else {
+			// Month switch: GardenCanvas consumes pendingDeepLink when the new
+			// month loads, centers the flower, and opens the reveal (same as
+			// ?flower= links). The deep link MUST be set before currentMonth —
+			// the month store change triggers the load synchronously.
+			pendingDeepLink.set(target.id);
+			currentMonth.set(target.date.slice(0, 7));
 		}
 	}
 
@@ -208,6 +230,16 @@
 	async function handleLogout() {
 		await fetch('/api/logout', { method: 'POST' });
 		isAdmin.set(false);
+		userRole.set(null);
+		// Cache Storage outlives the session cookie — clear it so authenticated
+		// SSR pages cached by the service worker can't be served to the next
+		// person on a shared device. The SW repopulates on the next visit.
+		try {
+			const keys = await caches.keys();
+			await Promise.all(keys.map((k) => caches.delete(k)));
+		} catch {
+			// Cache Storage unavailable — nothing cached, nothing to clear
+		}
 	}
 
 	// ─── Debug Menu (Ctrl+Shift+D) ───
@@ -225,17 +257,50 @@
 		return gardenCanvas?.getEngine?.() ?? null;
 	}
 
-	// Wire up timelapse and ceremony text callbacks once engine is ready
+	// ─── ambient audio scene (phase + weather) ───
+	let currentWeather: string | undefined;
+
+	function pushAudioScene() {
+		ambientAudio.setScene({ phase, weather: currentWeather });
+	}
+
+	function handleAudioToggle(on: boolean) {
+		// Sync the soundscape to the garden the moment sound comes on
+		if (on) pushAudioScene();
+	}
+
+	// Wire up timelapse, ceremony text, and engine bus events once engine is ready
 	$effect(() => {
+		let unsubEcho: (() => void) | null = null;
+		let unsubTheme: (() => void) | null = null;
+		let unsubWeather: (() => void) | null = null;
+		let pollTimer: ReturnType<typeof setTimeout> | null = null;
 		const check = () => {
 			const eng = getEngine();
 			if (eng) {
 				eng.onTimelapseDate = (d: string | null) => { timelapseDate = d; };
+				// Resurfacing petal clicked — same navigation as the editor's echo card
+				unsubEcho = eng.bus.on('echo:visit', ({ entryId }) => {
+					const target = $entries.find((e) => e.id === entryId);
+					if (target) visitEchoEntry(target);
+				});
+				// Keep the ambient soundscape in step with the garden's scene
+				unsubTheme = eng.bus.on('theme:changed', () => pushAudioScene());
+				unsubWeather = eng.bus.on('weather:changed', ({ condition }) => {
+					currentWeather = condition;
+					pushAudioScene();
+				});
 			} else {
-				setTimeout(check, 500);
+				pollTimer = setTimeout(check, 500);
 			}
 		};
 		check();
+		return () => {
+			if (pollTimer) clearTimeout(pollTimer);
+			unsubEcho?.();
+			unsubTheme?.();
+			unsubWeather?.();
+		};
 	});
 
 </script>
@@ -263,6 +328,7 @@
 		<h1 class="site-name" onclick={handleTitleClick}>hikari.garden</h1>
 
 		<div class="controls">
+			<AudioToggle ontoggle={handleAudioToggle} />
 			{#if showHelpIcon}
 				<button class="btn btn-ghost btn-icon" onclick={() => (showHelp = true)} aria-label="What is this?"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></button>
 			{/if}
@@ -272,7 +338,8 @@
 			{#if $entries.length > 0}
 				<button class="btn btn-ghost btn-icon" onclick={() => (showStats = true)} aria-label="Garden stats"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg></button>
 			{/if}
-			{#if $isAdmin}
+			{#if $canPlant}
+				<!-- Owner AND companion can plant — the two-person garden -->
 				<button class="btn btn-plant-btn" onclick={() => (showEditor = true)} aria-label="Plant a flower">
 					<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
 					<span class="plant-label">Plant</span>
@@ -284,7 +351,7 @@
 		</div>
 	</div>
 
-	{#if $entries.length === 0 && !$isAdmin}
+	{#if $entries.length === 0 && !$canPlant}
 		<div class="empty-state" transition:fade>
 			<p>This garden is waiting for its first flower.</p>
 		</div>
@@ -325,7 +392,7 @@
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div class="editor-overlay" style="cursor:{$cursorDefault}" transition:fade={{ duration: 200 }} onclick={() => (showEditor = false)}>
 		<div class="editor-wrap" onclick={(e) => e.stopPropagation()}>
-			<JournalEditor onsubmit={handleSubmit} oncancel={() => (showEditor = false)} />
+			<JournalEditor onsubmit={handleSubmit} oncancel={() => (showEditor = false)} onvisitecho={visitEchoEntry} />
 		</div>
 	</div>
 {/if}

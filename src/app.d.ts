@@ -4,6 +4,7 @@ declare global {
 	namespace App {
 		interface Locals {
 			isAdmin: boolean;
+			role: 'owner' | 'companion' | null;
 		}
 	}
 }

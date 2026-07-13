@@ -115,11 +115,6 @@
 		{ key: 'hope' as const, label: 'hope', left: '#7b8a7b', right: '#77dd77' }
 	];
 
-	function formatDate(dateStr: string): string {
-		const d = new Date(dateStr + 'T00:00:00');
-		return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-	}
-
 	function formatDateShort(dateStr: string): string {
 		const d = new Date(dateStr + 'T00:00:00');
 		return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });

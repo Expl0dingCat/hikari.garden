@@ -5,6 +5,12 @@ export const entries = writable<JournalEntry[]>([]);
 export const selectedFlower = writable<JournalEntry | null>(null);
 export const isAdmin = writable(false);
 
+/** Logged-in role — 'owner', 'companion' (someone dear), or null for visitors */
+export const userRole = writable<'owner' | 'companion' | null>(null);
+
+/** Owner and companion can both plant flowers; owner-only UI stays on isAdmin */
+export const canPlant = derived(userRole, ($role) => $role !== null);
+
 /** Current month view in YYYY-MM format */
 export const currentMonth = writable<string>(new Date().toISOString().slice(0, 7));
 

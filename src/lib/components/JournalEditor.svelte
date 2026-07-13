@@ -1,11 +1,19 @@
 <script lang="ts">
-	import type { MoodVector, Song } from '$lib/types.js';
+	import type { JournalEntry, MoodVector, Song } from '$lib/types.js';
 	import MoodSelector from './MoodSelector.svelte';
+	import MoodWheel from './MoodWheel.svelte';
 	import FlowerPreview from './FlowerPreview.svelte';
 	import DatePicker from './DatePicker.svelte';
 	import SongPicker from './SongPicker.svelte';
+	import VoiceNote from './VoiceNote.svelte';
+	import DoodlePad from './DoodlePad.svelte';
+	import GratitudeField from './GratitudeField.svelte';
+	import ColorOfDay from './ColorOfDay.svelte';
+	import EchoCard from './EchoCard.svelte';
 	import { cursorDefault, cursorPointer } from '$lib/stores/garden.js';
+	import { toast } from '$lib/stores/toast.js';
 	import { hashString } from '$lib/generation/SeededRandom.js';
+	import { fade } from 'svelte/transition';
 	import { env } from '$env/dynamic/public';
 
 	import type { Weather } from '$lib/types.js';
@@ -13,13 +21,18 @@
 	const OWNER_TZ = env.PUBLIC_OWNER_TIMEZONE || 'America/Toronto';
 
 	type SubmitState = 'idle' | 'planting' | 'planted';
+	type MoodMode = 'sliders' | 'words';
+	type CaptureKind = 'voice' | 'doodle' | 'gratitude' | 'color';
 
 	interface Props {
-		onsubmit: (data: { title: string; text: string; mood: MoodVector; date: string; tags: string[]; weather?: Weather; images?: string[]; song?: Song; flowerSeed?: number }) => Promise<void> | void;
+		/** Must return the created entry so captures can be attached to its id */
+		onsubmit: (data: { title: string; text: string; mood: MoodVector; date: string; tags: string[]; weather?: Weather; images?: string[]; song?: Song; flowerSeed?: number; moodWords?: string[]; color?: string }) => Promise<JournalEntry> | JournalEntry;
 		oncancel: () => void;
+		/** "visit" on the floating echo card — parent closes the editor and deep-links the flower */
+		onvisitecho?: (entry: JournalEntry) => void;
 	}
 
-	let { onsubmit, oncancel }: Props = $props();
+	let { onsubmit, oncancel, onvisitecho }: Props = $props();
 
 	const DRAFT_KEY = 'hikari-draft';
 
@@ -56,12 +69,87 @@
 	let touchStartX = 0;
 	let touchStartY = 0;
 
+	// ─── Mood words (wheel) ───
+	// Old drafts have neither field — they fall back to sliders with no words
+	let moodMode = $state<MoodMode>(draft?.moodMode === 'words' ? 'words' : 'sliders');
+	let moodWords = $state<string[]>(Array.isArray(draft?.moodWords) ? draft.moodWords : []);
+
+	// ─── Little captures (voice / doodle / gratitude / color) ───
+	let openCapture = $state<CaptureKind | null>(null);
+	let captureEverOpened = $state<Record<CaptureKind, boolean>>({
+		voice: false,
+		doodle: false,
+		gratitude: false,
+		color: false
+	});
+	let voiceBlob = $state<Blob | null>(null);
+	let voiceDuration = $state(0);
+	let doodleBlob = $state<Blob | null>(null);
+	let gratitudeLines = $state<string[]>(Array.isArray(draft?.gratitude) ? draft.gratitude : []);
+	let dayColor = $state<string | null>(typeof draft?.color === 'string' ? draft.color : null);
+
+	function toggleCapture(kind: CaptureKind) {
+		openCapture = openCapture === kind ? null : kind;
+		if (openCapture) {
+			// Keep once-opened captures mounted (hidden) so doodle strokes and
+			// voice previews survive collapsing the section
+			captureEverOpened = { ...captureEverOpened, [kind]: true };
+		}
+	}
+
+	// ─── Echo from earlier years for the selected date ───
+	let echo = $state<{ entry: JournalEntry; yearsAgo: number } | null>(null);
+	let echoDismissed = $state(false);
+
+	$effect(() => {
+		const d = date;
+		// A dismissal applies to the card for THIS date — picking a different
+		// date should let its own echo float up again
+		echoDismissed = false;
+		let cancelled = false;
+		(async () => {
+			try {
+				const res = await fetch(`/api/entries/on-this-day?date=${d}`);
+				if (!res.ok) return;
+				const data = await res.json();
+				const echoes: JournalEntry[] = data.echoes ?? [];
+				if (cancelled) return;
+				if (echoes.length === 0) {
+					echo = null;
+					return;
+				}
+				// Float only the most recent year's memory
+				const latest = echoes.reduce((a, b) => (a.date > b.date ? a : b));
+				const years = parseInt(d.slice(0, 4)) - parseInt(latest.date.slice(0, 4));
+				echo = { entry: latest, yearsAgo: Math.max(1, years) };
+			} catch {}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	function handleEchoVisit() {
+		if (!echo) return;
+		const target = echo.entry;
+		echo = null;
+		onvisitecho?.(target);
+	}
+
+	let swipeIgnored = false;
+
 	function handleTouchStart(e: TouchEvent) {
+		// Touch events fire alongside pointer events and bubble up here even
+		// when a capture widget handles them — a doodle stroke or a drag in an
+		// input must never be read as a panel swipe
+		const target = e.target as HTMLElement | null;
+		swipeIgnored = !!target?.closest('canvas, input, textarea, select, .capture-body');
 		touchStartX = e.touches[0].clientX;
 		touchStartY = e.touches[0].clientY;
 	}
 
 	function handleTouchEnd(e: TouchEvent) {
+		if (swipeIgnored) return;
 		const dx = e.changedTouches[0].clientX - touchStartX;
 		const dy = e.changedTouches[0].clientY - touchStartY;
 		if (Math.abs(dx) < 50 || Math.abs(dy) > Math.abs(dx)) return;
@@ -70,9 +158,15 @@
 	}
 
 	$effect(() => {
-		const d = { title, text, date, tags, mood, song, flowerSeed };
-		if (title || text || tags.length > 0 || song) {
+		// Superset of the old draft shape — old drafts without the new fields
+		// still load (each falls back to its default above)
+		const d = { title, text, date, tags, mood, song, flowerSeed, moodMode, moodWords, gratitude: gratitudeLines, color: dayColor };
+		if (title || text || tags.length > 0 || song || moodWords.length > 0 || gratitudeLines.length > 0 || dayColor) {
 			try { sessionStorage.setItem(DRAFT_KEY, JSON.stringify(d)); } catch {}
+		} else {
+			// Everything was deliberately emptied — drop the stale snapshot so
+			// deleted content doesn't resurrect when the editor reopens
+			clearDraft();
 		}
 	});
 
@@ -128,6 +222,14 @@
 		tags = tags.filter((t) => t !== tag);
 	}
 
+	// Shown when the browser can't decode a format locally (e.g. HEIC on Chrome);
+	// the upload itself still works — the server converts it.
+	const PREVIEW_FALLBACK =
+		'data:image/svg+xml,' +
+		encodeURIComponent(
+			'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="%23555" opacity="0"/><text x="32" y="40" font-size="28" text-anchor="middle">🌸</text></svg>'
+		);
+
 	function handleFiles(files: FileList | null) {
 		if (!files) return;
 		for (const file of files) {
@@ -148,16 +250,90 @@
 		handleFiles(e.dataTransfer?.files ?? null);
 	}
 
+	// Mirrors the server's accepted inputs — HEIC/HEIF are converted server-side
+	const UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif'];
+	const UPLOAD_MAX_SIZE = 50 * 1024 * 1024;
+
 	async function uploadImages(): Promise<string[]> {
 		if (imageFiles.length === 0) return [];
 		const formData = new FormData();
 		for (const file of imageFiles) {
+			if (!UPLOAD_TYPES.includes(file.type)) {
+				throw new Error(`${file.name}: unsupported image format`);
+			}
+			if (file.size > UPLOAD_MAX_SIZE) {
+				throw new Error(`${file.name} is too large (max 50MB)`);
+			}
 			formData.append('images', file);
 		}
 		const res = await fetch('/api/images', { method: 'POST', body: formData });
-		if (!res.ok) throw new Error('Failed to upload images');
+		if (!res.ok) {
+			const err = await res.json().catch(() => null);
+			throw new Error(err?.error ?? 'Failed to upload images');
+		}
 		const data = await res.json();
 		return data.filenames;
+	}
+
+	const VOICE_EXT: Record<string, string> = {
+		'audio/webm': 'webm',
+		'audio/ogg': 'ogg',
+		'audio/mp4': 'm4a',
+		'audio/mpeg': 'mp3'
+	};
+
+	/**
+	 * Upload captures to the freshly created entry. Failures are soft:
+	 * the entry is already planted, so we only collect names to whisper about.
+	 */
+	async function uploadCaptures(entryId: string): Promise<string[]> {
+		const failed: string[] = [];
+
+		if (voiceBlob) {
+			try {
+				// Strip codec suffixes (e.g. "audio/webm;codecs=opus") — the server
+				// matches on the bare MIME type
+				const type = (voiceBlob.type || 'audio/webm').split(';')[0];
+				const ext = VOICE_EXT[type] || 'webm';
+				const fd = new FormData();
+				fd.append('entryId', entryId);
+				fd.append('kind', 'voice');
+				fd.append('file', new Blob([voiceBlob], { type }), `voice.${ext}`);
+				fd.append('meta', JSON.stringify({ duration: voiceDuration }));
+				const res = await fetch('/api/attachments', { method: 'POST', body: fd });
+				if (!res.ok) failed.push('the voice note');
+			} catch {
+				failed.push('the voice note');
+			}
+		}
+
+		if (doodleBlob) {
+			try {
+				const fd = new FormData();
+				fd.append('entryId', entryId);
+				fd.append('kind', 'doodle');
+				fd.append('file', doodleBlob, 'doodle.png');
+				const res = await fetch('/api/attachments', { method: 'POST', body: fd });
+				if (!res.ok) failed.push('the doodle');
+			} catch {
+				failed.push('the doodle');
+			}
+		}
+
+		if (gratitudeLines.length > 0) {
+			try {
+				const fd = new FormData();
+				fd.append('entryId', entryId);
+				fd.append('kind', 'gratitude');
+				fd.append('meta', JSON.stringify({ lines: gratitudeLines.slice(0, 3) }));
+				const res = await fetch('/api/attachments', { method: 'POST', body: fd });
+				if (!res.ok) failed.push('the gratitudes');
+			} catch {
+				failed.push('the gratitudes');
+			}
+		}
+
+		return failed;
 	}
 
 	async function handleSubmit() {
@@ -165,18 +341,48 @@
 		submitState = 'planting';
 		try {
 			const images = await uploadImages();
-			await onsubmit({ title, text, mood, date, tags, weather, images: images.length > 0 ? images : undefined, song, flowerSeed });
+			const created = await onsubmit({
+				title,
+				text,
+				mood,
+				date,
+				tags,
+				weather,
+				images: images.length > 0 ? images : undefined,
+				song,
+				flowerSeed,
+				// Words only travel with the entry while words mode is active —
+				// slider edits mutate the mood vector without re-blending, so
+				// stale words would contradict the vector they claim to describe
+				moodWords: moodMode === 'words' && moodWords.length > 0 ? moodWords : undefined,
+				color: dayColor ?? undefined
+			});
+			// Captures need the entry id; failures never roll back the entry
+			const failedCaptures = created?.id ? await uploadCaptures(created.id) : [];
 			clearDraft();
 			submitState = 'planted';
+			if (failedCaptures.length > 0) {
+				toast(`the flower is planted, but ${failedCaptures.join(' and ')} couldn't be tucked in beside it`, 'warn');
+			}
 			setTimeout(() => oncancel(), 1200);
 		} catch (e) {
-			alert(e instanceof Error ? e.message : 'Failed to save entry');
+			toast(e instanceof Error ? e.message : 'Failed to save entry', 'warn');
 			submitState = 'idle';
 		}
 	}
 </script>
 
 <div class="editor" style="cursor:{$cursorDefault};--cursor-pointer:{$cursorPointer}">
+	{#if echo && !echoDismissed}
+		<div class="echo-float" transition:fade={{ duration: 300 }}>
+			<EchoCard
+				entry={echo.entry}
+				yearsAgo={echo.yearsAgo}
+				onvisit={handleEchoVisit}
+				ondismiss={() => (echoDismissed = true)}
+			/>
+		</div>
+	{/if}
 	<div class="top-bar" class:mobile-hide={mobileStep === 1}>
 		<input
 			bind:value={title}
@@ -228,13 +434,93 @@
 								<!-- svelte-ignore a11y_click_events_have_key_events -->
 								<!-- svelte-ignore a11y_no_static_element_interactions -->
 								<div class="image-thumb" onclick={(e) => { e.stopPropagation(); removeImage(i); }}>
-									<img {src} alt="preview" />
+									<img {src} alt="preview" onerror={(e) => { (e.currentTarget as HTMLImageElement).src = PREVIEW_FALLBACK; }} />
 									<span class="remove-img">&times;</span>
 								</div>
 							{/each}
 						</div>
 					{:else}
 						<span class="upload-hint">drop images here or click to browse</span>
+					{/if}
+				</div>
+
+				<div class="more-ways">
+					<div class="capture-chips">
+						<span class="more-ways-label">more ways</span>
+						<button
+							type="button"
+							class="capture-chip"
+							class:open={openCapture === 'voice'}
+							class:filled={!!voiceBlob}
+							onclick={() => toggleCapture('voice')}
+							disabled={locked}
+							aria-expanded={openCapture === 'voice'}
+						><span class="chip-icon" aria-hidden="true">🎙</span> voice</button>
+						<button
+							type="button"
+							class="capture-chip"
+							class:open={openCapture === 'doodle'}
+							class:filled={!!doodleBlob}
+							onclick={() => toggleCapture('doodle')}
+							disabled={locked}
+							aria-expanded={openCapture === 'doodle'}
+						><span class="chip-icon" aria-hidden="true">✏️</span> doodle</button>
+						<button
+							type="button"
+							class="capture-chip"
+							class:open={openCapture === 'gratitude'}
+							class:filled={gratitudeLines.length > 0}
+							onclick={() => toggleCapture('gratitude')}
+							disabled={locked}
+							aria-expanded={openCapture === 'gratitude'}
+						><span class="chip-icon" aria-hidden="true">✨</span> gratitude</button>
+						<button
+							type="button"
+							class="capture-chip"
+							class:open={openCapture === 'color'}
+							class:filled={!!dayColor}
+							onclick={() => toggleCapture('color')}
+							disabled={locked}
+							aria-expanded={openCapture === 'color'}
+						>
+							{#if dayColor}
+								<span class="chip-swatch" style="background: {dayColor}"></span>
+							{:else}
+								<span class="chip-icon" aria-hidden="true">🎨</span>
+							{/if}
+							color
+						</button>
+					</div>
+
+					{#if captureEverOpened.voice}
+						<div class="capture-body" class:capture-hidden={openCapture !== 'voice'}>
+							<VoiceNote
+								{locked}
+								onrecorded={(blob, durationSec) => {
+									voiceBlob = blob;
+									voiceDuration = durationSec;
+								}}
+								oncleared={() => {
+									voiceBlob = null;
+									voiceDuration = 0;
+								}}
+							/>
+						</div>
+					{/if}
+					{#if captureEverOpened.doodle}
+						<div class="capture-body" class:capture-hidden={openCapture !== 'doodle'}>
+							<DoodlePad {locked} onchange={(blob) => (doodleBlob = blob)} />
+						</div>
+					{/if}
+					{#if captureEverOpened.gratitude}
+						<div class="capture-body" class:capture-hidden={openCapture !== 'gratitude'}>
+							<GratitudeField {locked} lines={gratitudeLines} onchange={(lines) => (gratitudeLines = lines)} />
+						</div>
+					{/if}
+					{#if captureEverOpened.color}
+						<div class="capture-body" class:capture-hidden={openCapture !== 'color'}>
+							<ColorOfDay {locked} color={dayColor} onchange={(c) => (dayColor = c)} />
+						</div>
 					{/if}
 				</div>
 
@@ -266,12 +552,40 @@
 			<div class="panel panel-flower">
 				<div class="panel-flower-scroll">
 					<div class="preview-section">
-						<FlowerPreview {mood} {flowerSeed} />
+						<FlowerPreview {mood} {flowerSeed} color={dayColor} />
 						<button class="preview-close-btn" onclick={oncancel} aria-label="Close">&times;</button>
 					</div>
 
+					<div class="mood-mode-row" role="group" aria-label="mood input mode">
+						<button
+							type="button"
+							class="mode-btn"
+							class:active={moodMode === 'sliders'}
+							onclick={() => (moodMode = 'sliders')}
+							disabled={locked}
+						>sliders</button>
+						<button
+							type="button"
+							class="mode-btn"
+							class:active={moodMode === 'words'}
+							onclick={() => (moodMode = 'words')}
+							disabled={locked}
+						>words</button>
+					</div>
+
 					<div class="mood-section">
-						<MoodSelector bind:mood />
+						{#if moodMode === 'sliders'}
+							<MoodSelector bind:mood />
+						{:else}
+							<MoodWheel
+								{moodWords}
+								{locked}
+								onchange={(words, blended) => {
+									moodWords = words;
+									mood = blended;
+								}}
+							/>
+						{/if}
 					</div>
 
 					<SongPicker value={song} onchange={(s) => (song = s)} disabled={locked} />
@@ -334,6 +648,7 @@
 
 <style>
 	.editor {
+		position: relative;
 		background: var(--ui-card);
 		border: 1px solid var(--ui-card-border);
 		border-radius: 20px;
@@ -459,6 +774,122 @@
 	.mood-section {
 		border-radius: 14px;
 		overflow: hidden;
+	}
+
+	/* Floating memory echo — sits above the card, never blocks it */
+	.echo-float {
+		position: absolute;
+		top: -10px;
+		right: 0;
+		transform: translateY(-100%);
+		z-index: 5;
+	}
+
+	.mood-mode-row {
+		display: flex;
+		gap: 4px;
+		align-self: center;
+	}
+
+	.mode-btn {
+		font-family: inherit;
+		font-size: 11px;
+		padding: 4px 12px;
+		border: 1px solid var(--ui-input-border);
+		border-radius: 999px;
+		background: transparent;
+		color: var(--ui-text-muted);
+		cursor: var(--cursor-pointer, pointer);
+		letter-spacing: 0.3px;
+		transition: border-color 0.2s, color 0.2s, background 0.2s;
+	}
+	.mode-btn:hover:not(:disabled) {
+		color: var(--ui-text);
+	}
+	.mode-btn.active {
+		border-color: var(--ui-input-focus);
+		color: var(--ui-text);
+		background: var(--ui-bar-bg, rgba(255, 255, 255, 0.06));
+	}
+	.mode-btn:disabled {
+		opacity: 0.5;
+		cursor: default;
+	}
+
+	/* ─── "more ways" capture chips ─── */
+	.more-ways {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		flex-shrink: 0;
+	}
+
+	.capture-chips {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+
+	.more-ways-label {
+		font-size: 11px;
+		color: var(--ui-text-muted);
+		letter-spacing: 0.4px;
+		margin-right: 2px;
+	}
+
+	.capture-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		font-family: inherit;
+		font-size: 11px;
+		padding: 4px 11px;
+		border: 1px solid var(--ui-input-border);
+		border-radius: 999px;
+		background: transparent;
+		color: var(--ui-text-muted);
+		cursor: var(--cursor-pointer, pointer);
+		letter-spacing: 0.3px;
+		transition: border-color 0.2s, color 0.2s, background 0.2s;
+	}
+	.capture-chip:hover:not(:disabled) {
+		border-color: var(--ui-input-focus);
+		color: var(--ui-text);
+	}
+	.capture-chip.open {
+		border-color: var(--ui-input-focus);
+		color: var(--ui-text);
+		background: var(--ui-bar-bg, rgba(255, 255, 255, 0.06));
+	}
+	.capture-chip.filled {
+		color: var(--ui-text-soft);
+		border-color: var(--ui-input-focus);
+	}
+	.capture-chip:disabled {
+		opacity: 0.5;
+		cursor: default;
+	}
+
+	.chip-icon {
+		font-size: 11px;
+		line-height: 1;
+	}
+
+	.chip-swatch {
+		width: 10px;
+		height: 10px;
+		border-radius: 50%;
+		flex-shrink: 0;
+	}
+
+	.capture-body {
+		padding: 10px 12px;
+		border: 1px dashed var(--ui-input-border);
+		border-radius: 12px;
+	}
+	.capture-hidden {
+		display: none;
 	}
 
 	.journal-textarea {
@@ -782,6 +1213,10 @@
 			display: none;
 		}
 		.mobile-hide {
+			display: none;
+		}
+		/* The editor fills the screen on mobile — no room to float a memory */
+		.echo-float {
 			display: none;
 		}
 

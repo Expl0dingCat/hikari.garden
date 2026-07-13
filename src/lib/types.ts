@@ -21,6 +21,19 @@ export interface Song {
 	previewUrl?: string; // 30-second MP3 preview (often null for newer tracks)
 }
 
+export type AttachmentKind = 'voice' | 'doodle' | 'gratitude';
+
+export interface Attachment {
+	id: string;
+	entryId: string;
+	kind: AttachmentKind;
+	filename?: string; // null for metadata-only kinds (gratitude)
+	meta?: Record<string, unknown>; // e.g. { lines: string[] } for gratitude, { duration } for voice
+	createdAt: number;
+}
+
+export type EntryAuthor = 'owner' | 'companion';
+
 export interface JournalEntry {
 	id: string;
 	date: string; // YYYY-MM-DD
@@ -29,14 +42,39 @@ export interface JournalEntry {
 	title: string; // short heading, max 50 chars
 	text: string;
 	mood: MoodVector;
+	moodWords?: string[]; // 1–3 words from the mood wheel
+	color?: string; // "color of the day" hex, tints the flower's accent gene
+	author: EntryAuthor;
+	/** 1 = hikari 1 flower (renders pixel-identical forever); 2 = grows, can hybridize/mutate */
+	dnaVersion: number;
 	flowerSeed: number;
 	flowerName: string;
 	tags?: string[];
 	weather?: Weather;
 	images?: string[];
 	song?: Song;
+	attachments?: Attachment[];
 	smells: number;
+	dewCount?: number; // anonymous visitor dewdrops
 	isStarred: boolean;
+}
+
+export interface Collection {
+	id: string;
+	name: string;
+	description?: string;
+	createdAt: number;
+	sort: number;
+	entryIds: string[];
+}
+
+export interface Letter {
+	id: string;
+	entryId?: string;
+	body: string;
+	unlockDate: string; // YYYY-MM-DD
+	createdAt: number;
+	openedAt?: number;
 }
 
 export type PetalShapeId =

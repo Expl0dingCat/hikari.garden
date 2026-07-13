@@ -4,6 +4,8 @@
  * Returns hours in local time (fractional, e.g. 6.5 = 6:30 AM).
  */
 
+import { dlog } from '$lib/debug.js';
+
 const DEG = Math.PI / 180;
 const RAD = 180 / Math.PI;
 
@@ -89,8 +91,8 @@ export function computeSolarTimes(lat: number, lng: number, date: Date = new Dat
 
 	// Step 9: LMT → UTC (subtract longitude hour offset)
 	// Step 10: UTC → local timezone
-	let sunrise = ((sunriseLMT - lngHour + tzOffset) % 24 + 24) % 24;
-	let sunset = ((sunsetLMT - lngHour + tzOffset) % 24 + 24) % 24;
+	const sunrise = ((sunriseLMT - lngHour + tzOffset) % 24 + 24) % 24;
+	const sunset = ((sunsetLMT - lngHour + tzOffset) % 24 + 24) % 24;
 
 	// Civil twilight (~6 degrees below horizon → roughly 30 min before/after)
 	const dawnStart = sunrise - 0.5;
@@ -167,7 +169,7 @@ export function initSolarTimes(onUpdate?: () => void) {
 					sunset: cachedTimes.sunset
 				}));
 			} catch { /* localStorage full or unavailable */ }
-			console.log('[solar] IP-based: sunrise=' + cachedTimes.sunrise.toFixed(2) + ' sunset=' + cachedTimes.sunset.toFixed(2) + ' lat=' + data.latitude + ' lng=' + data.longitude);
+			dlog('[solar] IP-based: sunrise=' + cachedTimes.sunrise.toFixed(2) + ' sunset=' + cachedTimes.sunset.toFixed(2) + ' lat=' + data.latitude + ' lng=' + data.longitude);
 			onUpdate?.();
 		})
 		.catch(() => { /* stick with defaults */ });

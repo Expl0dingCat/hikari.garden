@@ -12,7 +12,12 @@ const MIME_TYPES: Record<string, string> = {
 	gif: 'image/gif'
 };
 
-export const GET: RequestHandler = async ({ params }) => {
+/**
+ * Serves an uploaded image. `?size=thumb|display` selects a resized webp
+ * variant; images uploaded before the pipeline existed (or GIFs, or a bare
+ * variant request) fall back to the original file.
+ */
+export const GET: RequestHandler = async ({ params, url }) => {
 	const { filename } = params;
 
 	// Prevent path traversal
@@ -20,12 +25,21 @@ export const GET: RequestHandler = async ({ params }) => {
 		return new Response('Not found', { status: 404 });
 	}
 
-	const filepath = resolve(IMAGE_DIR, filename);
+	const size = url.searchParams.get('size');
+	const base = filename.replace(/\.\w+$/, '');
+	let serve = filename;
+	if (size === 'thumb' && existsSync(resolve(IMAGE_DIR, `${base}.thumb.webp`))) {
+		serve = `${base}.thumb.webp`;
+	} else if (size === 'display' && existsSync(resolve(IMAGE_DIR, `${base}.disp.webp`))) {
+		serve = `${base}.disp.webp`;
+	}
+
+	const filepath = resolve(IMAGE_DIR, serve);
 	if (!existsSync(filepath)) {
 		return new Response('Not found', { status: 404 });
 	}
 
-	const ext = filename.split('.').pop()?.toLowerCase() || '';
+	const ext = serve.split('.').pop()?.toLowerCase() || '';
 	const contentType = MIME_TYPES[ext] || 'application/octet-stream';
 	const buffer = readFileSync(filepath);
 

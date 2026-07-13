@@ -1,7 +1,70 @@
-import type { MoodVector, FlowerDNA, PetalShapeId } from '$lib/types.js';
-import { mulberry32, pick, range, rangeInt } from './SeededRandom.js';
-import { getPalette, lerpColor } from './ColorPalettes.js';
+import type { MoodVector, FlowerDNA, PetalShapeId, EntryAuthor } from '$lib/types.js';
+import { mulberry32, hashString, pick, range, rangeInt } from './SeededRandom.js';
+import { getPalette, lerpColor, rotateHue } from './ColorPalettes.js';
 import { getAllShapeIds } from './PetalShapes.js';
+
+/**
+ * Optional v2 gene expression. Callers must pass this ONLY for entries with
+ * dnaVersion >= 2 — when omitted, generateFlowerDNA is byte-for-byte the
+ * v1 function and legacy flowers stay pixel-identical forever.
+ */
+export interface V2Genes {
+	/** Cross-pollination: seed of another entry planted within 48h */
+	hybrid?: { partnerSeed: number };
+	/** 'companion' shifts the stem hue ~40° toward teal */
+	author?: EntryAuthor;
+}
+
+/**
+ * Growth curve for dnaVersion >= 2 flowers: new flowers plant as ~buds
+ * (30% of their genetic bloom) and reach full bloom over ~3 real days.
+ */
+export function getGrowthFactor(ageDays: number): number {
+	return Math.min(1, 0.3 + 0.7 * (ageDays / 3));
+}
+
+/**
+ * Neutral mood used to derive a hybrid partner's palette from its seed
+ * alone. Using a fixed mood (not the partner entry's actual mood) keeps
+ * hybrids deterministic from the two seeds and stable even if the partner
+ * entry is later edited.
+ */
+const NEUTRAL_MOOD: MoodVector = { joy: 0.5, energy: 0.5, tenderness: 0.5, clarity: 0.5, hope: 0.5 };
+
+/**
+ * Shared blend strength for a hybrid pair. Seeds are sorted before hashing
+ * so the pair (a, b) and (b, a) always mix with the same factor —
+ * order-independent cross-pollination.
+ */
+export function hybridMixFactor(seedA: number, seedB: number): number {
+	const lo = Math.min(seedA, seedB);
+	const hi = Math.max(seedA, seedB);
+	const rng = mulberry32(hashString(`hybrid:${lo}:${hi}`));
+	return 0.4 + rng() * 0.25;
+}
+
+const MUTATION_RATE = 1 / 24;
+const MUTATIONS = [
+	{ id: 'silver-stem', name: 'a silver stem' },
+	{ id: 'double-crown', name: 'a double crown' },
+	{ id: 'moonlit-glow', name: 'moonlit glow' }
+] as const;
+
+/** Moonlit silver-grey used for the silver-stem mutation (stem + leaves) */
+const SILVER_STEM = '#a8b2c0';
+
+/**
+ * Rarity roll — ~1 in 24 dnaVersion >= 2 flowers carries exactly one
+ * mutation, decided purely by the flower's seed. Returns null for v1
+ * entries (they never mutate) and for unmutated seeds.
+ */
+export function getMutation(entry: { flowerSeed: number; dnaVersion: number }): { id: string; name: string } | null {
+	if ((entry.dnaVersion ?? 1) < 2) return null;
+	const rng = mulberry32(hashString(`mutation:${entry.flowerSeed}`));
+	if (rng() >= MUTATION_RATE) return null;
+	const idx = Math.min(MUTATIONS.length - 1, Math.floor(rng() * MUTATIONS.length));
+	return MUTATIONS[idx];
+}
 
 const SHAPE_MOOD_MAP: Record<string, PetalShapeId[]> = {
 	tender: ['round', 'heart', 'bell', 'lotus'],
@@ -25,7 +88,23 @@ function selectPetalShape(mood: MoodVector, rng: () => number): PetalShapeId {
 	return pick(rng, getAllShapeIds());
 }
 
-export function generateFlowerDNA(mood: MoodVector, seed: number): FlowerDNA {
+/**
+ * Deterministic DNA from (mood, seed). `accentOverride` (the entry's
+ * "color of the day") replaces ONLY dna.accentColor — every other gene and
+ * every rng draw is untouched, so v1 flowers stay pixel-identical.
+ *
+ * `v2` gates ALL living-garden behavior (hybrids, companion tint,
+ * mutations) — pass it only for entries with dnaVersion >= 2. Every v2
+ * change is post-processing on the finished gene object using separate
+ * seeded rng streams, so the base draws (and therefore v1 output) are
+ * untouched.
+ */
+export function generateFlowerDNA(
+	mood: MoodVector,
+	seed: number,
+	accentOverride?: string,
+	v2?: V2Genes
+): FlowerDNA {
 	const rng = mulberry32(seed);
 
 	// Palette selection now uses weighted random instead of blending
@@ -85,7 +164,7 @@ export function generateFlowerDNA(mood: MoodVector, seed: number): FlowerDNA {
 	// --- Center size: varies per flower ---
 	const centerSize = 1 + rng() * 1.5 + mood.energy * 0.5;
 
-	return {
+	const dna: FlowerDNA = {
 		petalCount,
 		petalShape: selectPetalShape(mood, rng),
 		petalSize: Math.max(0.4, Math.min(1.8, petalSize)),
@@ -105,6 +184,52 @@ export function generateFlowerDNA(mood: MoodVector, seed: number): FlowerDNA {
 		innerPetalColor,
 		droopAngle,
 		centerSize: Math.max(0.5, Math.min(3, centerSize)),
-		accentColor: palette.accent
+		accentColor: accentOverride ?? palette.accent
 	};
+
+	// v1 entries stop here — nothing below may run for them (sacred rule)
+	if (!v2) return dna;
+
+	// --- Hybrid: cross-pollination with a neighbor planted within 48h ---
+	// The partner's colors come from its seed + NEUTRAL_MOOD only, and the
+	// blend strength hashes the SORTED seed pair — same pair, same hybrid.
+	if (v2.hybrid) {
+		const partner = getPalette(NEUTRAL_MOOD, mulberry32(v2.hybrid.partnerSeed));
+		const t = hybridMixFactor(seed, v2.hybrid.partnerSeed);
+		dna.petalColors = [dna.petalColors[0], lerpColor(dna.petalColors[1], partner.petals[1], t)];
+		dna.innerPetalColor = lerpColor(partner.petals[1], dna.centerColor, 0.35);
+	}
+
+	// --- Companion tint: stem leans ~40° toward teal ---
+	if (v2.author === 'companion') {
+		dna.stemColor = rotateHue(dna.stemColor, 40);
+	}
+
+	// --- Rarity: at most one mutation, rolled purely from the seed ---
+	const mutation = getMutation({ flowerSeed: seed, dnaVersion: 2 });
+	if (mutation) {
+		if (mutation.id === 'silver-stem') {
+			// Stem AND leaves render from stemColor in PixelArtRenderer
+			dna.stemColor = SILVER_STEM;
+		} else if (mutation.id === 'double-crown') {
+			const wasSingleLayer = dna.petalLayers < 2;
+			dna.petalLayers = 2;
+			// Inner ring draws the full petalCount, so +2 adds crown petals
+			dna.petalCount = Math.min(14, dna.petalCount + 2);
+			const mrng = mulberry32(hashString(`mutation-genes:${seed}`));
+			while (dna.petalVariation.length < dna.petalCount) {
+				dna.petalVariation.push(range(mrng, 0.92, 1.08));
+			}
+			// Flowers that were single-layer never got a blended inner color;
+			// hybrids already derived theirs from the partner — keep that.
+			if (wasSingleLayer && !v2.hybrid) {
+				dna.innerPetalColor = lerpColor(dna.petalColors[1], dna.centerColor, 0.35);
+			}
+		} else if (mutation.id === 'moonlit-glow') {
+			// DNA half: baked sparkle pixels. FlowerSprite adds the glow pulse.
+			dna.sparkle = true;
+		}
+	}
+
+	return dna;
 }
